@@ -1,31 +1,36 @@
 # demoreel
 
-Scripted product demo videos ("videos as code"). Write a short Playwright scenario, and
-demoreel records it in headless Chromium, adds a smooth cursor and automatic zoom onto
-whatever you click or type into, and renders an MP4 with
-[OpenScreen](https://github.com/siddharthvaddem/openscreen)'s own exporter. No screen
-recorder, no editing timeline: change the script, run it again.
+Videos demo de producto como código ("videos as code"). Escribes un escenario corto de
+Playwright y demoreel lo graba en Chromium headless, agrega un cursor suave y zoom automático
+sobre cada clic o campo, y renderiza un MP4 con el exporter de
+[OpenScreen](https://github.com/siddharthvaddem/openscreen). Sin grabador de pantalla y sin
+editor de timeline: cambias el guion y lo ejecutas otra vez.
 
-![demo: recorded, zoomed and rendered by demoreel](docs/assets/local-demo.gif)
+**Nuevo: [Demoreel Studio](#demoreel-studio)**, la app web local para ver grabaciones en vivo,
+revisar la timeline, re-renderizar sin volver a grabar, unificar clips, elegir voces de
+Fish Audio y guardar accesos a sitios. Funciona junto al servidor MCP de demoreel, que se
+conecta con Claude, Cursor, OpenCode, Antigravity y cualquier agente compatible con MCP.
 
-[MP4 (960px)](docs/assets/local-demo.mp4) · contact sheet with marks (made by
-[framesheet](https://github.com/phil65/framesheet) from `marks.json`):
+![demo: grabado, con zoom y renderizado por demoreel](docs/assets/local-demo.gif)
 
-![contact sheet of the demo video with click, target, zoom and caption marks](docs/assets/local-demo-sheet.png)
+[MP4 (960px)](docs/assets/local-demo.mp4) · contact sheet con marcas (generado por
+[framesheet](https://github.com/phil65/framesheet) a partir de `marks.json`):
+
+![contact sheet del video demo con marcas de clics, objetivos, zoom y captions](docs/assets/local-demo-sheet.png)
 
 ```ts
 import { defineScenario } from "@phil65/demoreel";
 
 export default defineScenario({
 	name: "add-task",
-	serve: "./demo-app", // or skip this and scene.goto("https://your.app")
+	serve: "./demo-app", // o quita esto y usa scene.goto("https://tu-app.com")
 	viewport: { width: 1920, height: 1080 },
 	cssZoom: 1.5,
 	async run(scene, { baseUrl }) {
 		await scene.goto(`${baseUrl}/`);
-		await scene.caption("Add a task in seconds", { duration: 3000 });
-		await scene.type("#title", "Ship the demo video");
-		await scene.click("#add", { label: "add task" });
+		await scene.caption("Agrega una tarea en segundos", { duration: 3000 });
+		await scene.type("#title", "Grabar el video demo");
+		await scene.click("#add", { label: "agregar tarea" });
 		await scene.highlight("#count");
 	},
 });
@@ -33,228 +38,123 @@ export default defineScenario({
 
 ```bash
 npx @phil65/demoreel run add-task.scenario.ts
-# out/add-task/add-task.mp4, .openscreen project, timeline.json, marks.json, contact sheet
+# out/add-task/add-task.mp4, proyecto .openscreen, timeline.json, marks.json y contact sheet
 ```
 
-## Install
+## Cómo funciona
+
+1. **Escenario:** un archivo `*.scenario.ts` describe la app y las acciones con Playwright.
+2. **Grabación:** demoreel abre Chromium headless, captura frames por CDP screencast a un MP4 CFR
+   y registra en paralelo acciones, cajas de targets, cursor, captions y cues de voz.
+3. **Composición:** deriva zooms, recortes de inactividad, marcas y captions, y escribe el
+   proyecto OpenScreen, `timeline.json` y `marks.json`.
+4. **Render:** OpenScreen exporta el video; ffmpeg mezcla voz y música y escribe los subtítulos.
+   Studio puede seguir cada fase en vivo.
+
+## Novedades de esta versión
+
+- **Demoreel Studio**: monitor en vivo, timeline interactiva, rezoom/render, unificador de
+  clips y selector de voces Fish Audio en una app local.
+- **Fish Audio TTS**: narración con voces clonadas o de la biblioteca (`provider: "fish"`),
+  búsqueda y preview desde Studio o MCP, y caché SHA-256 en disco.
+- **Sitios y accesos**: guarda URL, login, correo, contraseña y notas una sola vez; inicia
+  sesión automática o manualmente y reutiliza las cookies en grabaciones e inspecciones.
+- **Telemetría en vivo**: cualquier grabación de la CLI o de un agente publica estado, eventos,
+  frames y clips en `~/.config/demoreel/live/`; Studio los muestra en tiempo real.
+- **Unificación de clips**: concatena varios módulos en un solo MP4 con stream-copy cuando es
+  compatible, re-encodea cuando hace falta y fusiona los `.vtt` con offsets exactos.
+- **Token de acceso** para exponer Studio por túneles (ngrok, cloudflared) sin dejarlo abierto.
+- **Render por hardware Intel QuickSync / VA-API** (`--vaapi`) para renders 1080p rápidos y con
+  bajo consumo de CPU.
+
+## Demoreel Studio
+
+**Demoreel Studio** es una app web local que acompaña a demoreel. Sirve para monitorear
+grabaciones en vivo lanzadas por cualquier agente MCP o por la CLI, revisar la timeline de un
+clip, re-renderizar sin volver a grabar, unificar módulos, buscar voces de Fish Audio y
+administrar accesos a sitios.
+
+### Levantar la app
 
 ```bash
-npm install -D @phil65/demoreel playwright
-npx playwright install chromium      # Linux CI: npx playwright install --with-deps chromium
-# ffmpeg with libx264 on PATH (or DEMOREEL_FFMPEG=/path/to/ffmpeg):
-sudo apt install ffmpeg              # macOS: brew install ffmpeg
-npx @phil65/demoreel doctor                  # checks Chromium, ffmpeg, GPU, framesheet
+# paquete publicado
+npx @phil65/demoreel studio --open
+
+# puerto y directorio de clips personalizados
+npx @phil65/demoreel studio --port 4400 --dir ./out
+
+# desde este repositorio (cambios locales)
+npm ci
+npx playwright install chromium
+npm run build
+node dist/cli.js studio --open
 ```
 
-- Node >= 20.11 or Bun. TypeScript scenarios run natively on Bun and Node >= 22.18
-  (type stripping; erasable syntax only). On older Node install `tsx` or `jiti` next to
-  the scenario (demoreel picks them up) or write the scenario as `.mjs`. In a package
-  without `"type": "module"`, name TypeScript scenarios `*.mts`.
-- `playwright` (or `playwright-core`) is a peer dependency; demoreel uses its Chromium.
-- **GPU recommended.** Rendering runs OpenScreen's WebGL (Pixi) + WebCodecs pipeline in
-  headless Chromium. demoreel probes for a hardware GL backend (Vulkan / GL on Linux, Metal
-  on macOS, D3D11 on Windows) and falls back to SwiftShader with a warning. Rough numbers
-  for a 17 s demo: 1080p30 (default) about 77 s on an integrated AMD GPU, 1080p60 about 130 s, 720p30 about 35 s; software
-  rendering is 10-20x slower (fine for 640x360 drafts and CI, slow for 1080p).
+Por defecto abre `http://127.0.0.1:4321` y escucha **solo en loopback**. El flag `--open` abre
+el navegador automáticamente; `--dir` agrega un directorio extra al escaneo de clips (además de
+`./out`).
 
-## CLI
+### Token de acceso para túneles
 
-```
-demoreel run <scenario.ts|js>     record, write project, render MP4, contact sheet
-    --out DIR  --no-render  --gif  --dry-run  --state FILE  --fps 30  --quality medium|good|source
-    --[no-]gpu  --trim-idle  --speed 1.5  --viewport 1280x720  --headed  -n 12  --framesheet auto|off
-demoreel inspect <url|scenario>   ARIA snapshot (+ optional --screenshot) of a page or scenario end state
-    --screenshot FILE  --state FILE  --viewport 1280x800  --headed
-demoreel login <url>              sign in in headed Chromium and save storageState (default .demoreel/auth.json)
-    --state FILE  --viewport 1280x800
-demoreel render <project.openscreen> [--out FILE.mp4 --fps --quality --[no-]gpu]
-demoreel rezoom <outdir>          re-derive zooms / idle cuts / keycaps / marks from timeline.json
-    --max-depth 4  --lead 350  --hold 800  --no-auto-zoom  --options JSON
-    --trim-idle  --idle-options '{"minMs":1500,"keepMs":600,"mode":"speed"}'  --show-keys  --render
-demoreel validate <project>       OpenScreen's validateProjectData / normalizeProjectEditor
-demoreel sheet <video|outdir>     framesheet inspect --marks marks.json, else ffmpeg tiles
-demoreel frame <video|outdir> <sec> [--out FILE.png]  extract one full-res PNG frame for review
-demoreel gif <video|outdir>       [--out FILE.gif --width 960 --fps 12]  two-pass palette README GIF
-demoreel mcp                      start the official MCP server over stdio
-demoreel init [dir] [--url URL] [--js]   scaffold a scenario (+ a demo app to record)
-demoreel doctor                   environment check
+Studio está pensado para correr en tu máquina. Si necesitas exponerlo con ngrok, cloudflared o
+similar, activa el token:
+
+```bash
+DEMOREEL_STUDIO_TOKEN=un-token-largo npx @phil65/demoreel studio
 ```
 
-Each run writes into `out/<name>/`:
+Abre una vez la URL de Studio (local o la del túnel) con `?token=un-token-largo`: Studio guarda
+una cookie `HttpOnly`/`SameSite=Strict`, elimina el token de la URL y protege todas las rutas.
+También acepta `Authorization: Bearer <token>` para integraciones.
 
-| file | what |
+### Las cuatro pestañas
+
+| pestaña | qué hace |
 | --- | --- |
-| `<name>.mp4` | the rendered video (with muxed AAC audio when `scene.say()` is used) |
-| `<name>.vtt` | WebVTT subtitles aligned to the rendered video (when `scene.say()` is used) |
-| `<name>.openscreen` | OpenScreen v2 project: open it in the OpenScreen app to tweak by hand, then `demoreel render` |
-| `recording.mp4` + `.cursor.json` | raw CFR recording and cursor telemetry (OpenScreen's sidecar format) |
-| `timeline.json` | what happened when: actions with target boxes, zoom / trim regions, captions, timings |
-| `marks.json` | the same in [framesheet's marks format](https://github.com/phil65/framesheet/blob/main/schema/marks.schema.json), in rendered-video coordinates |
-| `framesheet/` or `<name>.sheet.png` | contact sheet for review |
+| **Studio & Timeline** | Monitor en vivo (frames por SSE), modos Video final / Captura cruda / Contact sheet, timeline con carriles de zooms, recortes, voz y acciones, ajustes de zoom/corte con **Rezoom & Render**, y barra de clips para seleccionar y unificar. |
+| **Sitios & Accesos** | Guarda sitios con URL principal, URL de login, correo/usuario, contraseña y notas. Permite login automático headless o login manual en ventana visible (2FA, OAuth, CAPTCHA) y guarda las cookies de sesión. |
+| **Voces Fish Audio** | Busca voces de la biblioteca pública o tus voces clonadas, filtra por idioma/etiqueta, escucha una vista previa con la frase que quieras y elige voz, modelo, velocidad y latencia por defecto. |
+| **API Key & Config** | Guarda la API key de Fish Audio (enmascarada), la voz por defecto y el modelo. La configuración es global y la comparten Studio, la CLI y todos los agentes MCP. |
 
-## Scene API
+### Cómo funciona
 
-| method | does |
-| --- | --- |
-| `goto(url)` | navigate (the first call starts the recording) |
-| `click(target, { zoom, label, navigates })` | eased cursor travel, aim, click; zooms by default |
-| `select(target, value, { zoom, label })` | move to a `<select>` and pick an option cleanly |
-| `drag(from, to \| { dx, dy }, { duration, zoom })` | 60 Hz cursor-tracked drag (3D canvases, sliders, drag-and-drop) |
-| `type(target, text, { clear, zoom })` | click into a field and type with human-ish timing |
-| `hover(target, { dwell, zoom })` | move there and rest (no zoom unless asked) |
-| `moveTo(target \| {x, y})` | move the cursor, nothing else |
-| `scroll(target \| { by: px })` | smooth scroll (the page's or the target's scroll container) |
-| `press(key, { show, duration })` | keyboard shortcut (Playwright syntax); optional keycap HUD pill |
-| `pause(ms)` | wait |
-| `caption(text, { duration, wait, animation })` | caption overlay (an OpenScreen text annotation, sharp at any zoom; optional `fade` / `rise` / `pop` / `typewriter` animation) |
-| `say(text, [opts], [fn])` | voiceover narration via `@phil65/anyvoice` (free Edge TTS by default, OpenAI, ElevenLabs, Gemini, Cartesia, Deepgram) or native Fish Audio (`provider: "fish"`, `FISH_API_KEY`); supports `say(text, async (cue) => { await cue.at("word"); ... })` + `.vtt` subtitles |
-| `zoom(target, { depth, duration, context, wait })` | explicit zoom (integer tier `1..6`: 1.25x..5x) overriding auto zooms |
-| `highlight(target, { duration, color, dim, badge, zoom })` | outline with optional spotlight dim backdrop and callout badge |
-| `blur(target, { type, shape, intensity, mode, duration })` | blur or pixelate (`type: "mosaic"`) sensitive UI elements (alias `redact()`; DOM Gaussian blurs track scroll & zoom automatically; defaults to `"end"`) |
-| `arrow(target, { direction, color, duration })` | draw a crisp camera-tracked OpenScreen vector arrow pointing at an element |
-| `image(src, { x, y, width, height, duration })` | overlay a local PNG/JPG/SVG/WebP image or `data:image/...` URL on the rendered canvas |
+- **Configuración global compartida:** `~/.config/demoreel/config.json` (modo `0600`) guarda la
+  API key de Fish, la voz/modelo por defecto y los sitios guardados. La leen Studio, la CLI y
+  los servidores MCP de todos los agentes.
+- **Sesiones:** `~/.config/demoreel/sessions/<sitio>.json` (modo `0600`) guarda el
+  `storageState` de Playwright con las cookies del login.
+- **Bus de telemetría en vivo:** cada `demoreel run` (desde la CLI o desde MCP) escribe
+  `status.json`, `events.jsonl`, `live-frame.jpg` y `clips.json` en `~/.config/demoreel/live/`.
+  Studio se suscribe por SSE y muestra el frame actual, la acción, el progreso del render y los
+  clips terminados. Por eso puedes lanzar la grabación desde un agente en otra terminal y verla
+  en Studio sin integración adicional.
+- **Detección de clips:** Studio escanea `./out` y el directorio de `--dir`, lee `timeline.json`
+  de cada clip y muestra duración, zooms, recortes, cues de voz y acciones.
+- **Privacidad:** todo corre localmente. Las contraseñas nunca se envían al chat del agente ni
+  se escriben en el escenario o en el video; la UI y las tools MCP solo exponen si el sitio
+  tiene contraseña o sesión guardada, nunca el valor.
 
-`target` is a structured accessibility-first spec (`{ role, name?, exact?, nth? }`,
-`{ label, exact?, nth? }`, `{ placeholder, exact?, nth? }`, `{ text, exact?, nth? }`,
-`{ testId, nth? }`, `{ css, nth? }`), a CSS / Playwright selector string, or a `Locator` — e.g.
-`scene.click({ role: "button", name: "Save" })`. The first visible match (or `nth` visible match
-when given) is used and scrolled into view if needed; structured targets also produce readable
-default labels in `timeline.json` and `marks.json`. `scene.page` is the raw Playwright page.
+### Flujo recomendado
 
-Scenario options: `viewport`, `cssZoom` (crisper text: lay out at a smaller size and scale
-up), `serve` (static dir served at `ctx.baseUrl`, so `scene.goto("/")` works directly), `redact` (CSS selectors blurred before frame 0), `storageState` (Playwright storageState
-JSON, relative to the scenario file), `colorScheme`, `seed`, `pacing`
-(`speed`, `beforeAction`, `afterClick`, `typeDelay`, ...), `zoom` (see below), `look`
-(`wallpaper`, `padding`, `borderRadius`, `shadowIntensity`, `showBlur`, `crop`, `aspectRatio`,
-`captionPosition`, `captionFontSize`, `captionAnimation`, `showKeys`, `watermark`), `cursor` (`size`, `clickBounce`, `smoothing`, `motionBlur`,
-`show`), `clickRipple`, `trimIdle` (`true` or `{ minMs, keepMs, mode, speed, ignoreFrames }`),
-`voice` (`{ provider: "edge" | "openai" | "elevenlabs" | "gemini" | "cartesia" | "deepgram" | "fish", voice, model, language, speed, pitch, volume, instructions, latency, temperature, topP, sampleRate, gapMs, padMs, captions: "vtt" | "burned" | "off", cacheDir }`),
-`music` (`"./bed.mp3"`, `"https://..."`, or `{ src?, provider?: "elevenlabs" | "gemini", prompt?, model?, instrumental?, volume?, duck?, fadeInMs?, fadeOutMs?, loop?, startOffsetMs?, cacheDir? }`).
+1. Abre Studio con `studio --open`.
+2. Configura tu API key de Fish Audio y elige una voz (opcional: Edge TTS funciona sin claves).
+3. Guarda tus sitios en **Sitios & Accesos** y prueba el login.
+4. Conecta el servidor MCP en tu agente (siguiente sección).
+5. Pídele al agente que grabe un módulo; míralo en vivo en Studio.
+6. Revisa el contact sheet o un frame puntual y ajusta zooms/cortes con **Rezoom & Render**.
+7. Selecciona los clips en la barra izquierda y usa **Unificar clips** para armar el video final.
 
-### Voiceover narration (`scene.say`)
+## Conectar agentes por MCP
 
-Add synced voiceover with zero API keys (defaults to free Microsoft Edge Neural TTS via `@phil65/anyvoice`, with SHA-256 disk caching so re-runs only synthesize edited lines):
+demoreel incluye un servidor MCP oficial sobre stdio (`demoreel mcp`) con 11 herramientas que
+devuelven capturas PNG embebidas, contact sheets, frames a resolución completa y notificaciones
+de progreso. El servidor comparte la configuración global de Studio, así que la API key, la voz y
+los sitios se configuran una sola vez.
 
-```ts
-export default defineScenario({
-	name: "checkout",
-	voice: { provider: "edge", voice: "en-US-AndrewMultilingualNeural", speed: 1.05 },
-	async run(scene) {
-		await scene.goto("http://localhost:3000/");
-		// Standalone beat: holds automatically for the exact spoken duration
-		await scene.say("Welcome — let's check out in two clicks.");
-		// Narrate while acting: holds if actions finish faster than speech, never overlaps
-		await scene.say("Pick the Pro plan and click Checkout.", async (cue) => {
-			await cue.at("Pro", -150);
-			await scene.select({ label: "Plan" }, "pro");
-			await cue.at("Checkout", -150);
-			await scene.click({ role: "button", name: "Checkout" });
-		});
-	},
-});
-```
+### Claude Desktop, Cursor y Antigravity
 
-- `demoreel run --dry-run` warms the SHA-256 voice cache and reports per-cue spoken durations before recording.
-- `trimIdle` automatically keeps every voice cue intact while cutting dead silence between beats.
-- `demoreel render` / `demoreel rezoom --render` stream-copy the OpenScreen H.264 video (`-c:v copy`), mux all cues into AAC audio at post-trim timestamps, and write `<name>.vtt`.
-- Override provider or voice at run time without editing the scenario: `--voice-provider openai --voice nova` or `--no-voice`.
-
-### Background music (`music`)
-
-Layer a local track, cached HTTP(S) URL, or AI-generated instrumental bed (ElevenLabs Music via `ELEVENLABS_API_KEY` or Google Lyria via `GEMINI_API_KEY`). Tracks automatically loop/trim to the rendered duration, fade in/out cleanly, and **auto-duck smoothly under `scene.say()` voiceover cues** in the same `-c:v copy` ffmpeg pass:
-
-```ts
-export default defineScenario({
-	name: "launch",
-	// Static file or URL (cached on disk):
-	music: { src: "./bed.mp3", volume: 0.18, duck: 0.3, fadeInMs: 800, fadeOutMs: 1500 },
-	// Or AI-generated (SHA-256 cached by prompt + 5s duration bucket):
-	// music: { provider: "elevenlabs", prompt: "minimal upbeat lo-fi synth, instrumental" },
-	// music: { provider: "gemini", prompt: "warm clean acoustic tech background" },
-	async run(scene) { /* ... */ },
-});
-```
-
-Override on the CLI or MCP without editing the scenario: `--music ./bed.mp3`, `--music-provider elevenlabs --music-prompt "..."`, or `--no-music` (works on both `run` and `render`).
-
-Library: `recordScenario`, `dryRunScenario`, `resolveStorageState`, `deriveZoomRegions`,
-`deriveIdleRegions`, `buildProject`, `buildCursorData`, `buildMarks`, `renderProject`,
-`validateProject`, `rezoom`, `reviewSheet`, `extractFrame`, `exportGif`, `createMcpServer`,
-all typed (`dist/index.d.ts`).
-
-### Inspect before you script
-
-Before recording, inspect a URL to see its ARIA tree (and optionally save a PNG) so you can
-pick exact role/name or text targets without guessing:
-
-```bash
-npx @phil65/demoreel inspect https://your.app --screenshot page.png
-```
-
-Then validate a scenario with a fast dry run (no sleeps, no cursor animation, no ffmpeg, no
-output files):
-
-```bash
-npx @phil65/demoreel inspect demo.scenario.ts --screenshot end.png   # dry-run + end-state ARIA snapshot
-npx @phil65/demoreel run demo.scenario.ts --dry-run                  # dry-run with per-action summary
-```
-
-If a step fails, `demoreel inspect` reports which action failed and still prints the ARIA
-snapshot (and writes `--screenshot`) at the moment of failure.
-
-### Logged-in apps
-
-Save a Playwright `storageState` once in a headed browser, then reuse it across inspections
-and recordings:
-
-```bash
-npx @phil65/demoreel login https://your.app                          # saves .demoreel/auth.json
-npx @phil65/demoreel inspect https://your.app --state .demoreel/auth.json
-npx @phil65/demoreel run demo.scenario.ts --state .demoreel/auth.json
-```
-
-Or set `storageState: ".demoreel/auth.json"` in `defineScenario({ ... })` (resolved relative
-to the scenario file; `--state` overrides it relative to cwd). Add `.demoreel/` to
-`.gitignore` — it holds session cookies.
-
-## How cursor and zoom are derived
-
-- **Cursor**: every Scene action moves the real mouse along an eased, slightly arced Bezier
-  path (duration from Fitts' law, seeded jitter, so re-runs look the same). Positions are
-  sampled at ~60 Hz on the recording clock (CDP screencast frame timestamps) with cursor type
-  (arrow / pointer / text from the element's CSS) and click events, and written as OpenScreen
-  cursor telemetry. OpenScreen draws the cursor in the export (smoothing, click bounce,
-  motion blur), so it stays sharp under zoom.
-- **Zoom**: each click / type (and hover with `zoom: true`) records the target's bounding box.
-  The depth is the deepest of OpenScreen's six levels (1.25x to 5x) at which the box still
-  fits 80% of the view width and 50% of its height (capped by `zoom.maxDepth`, default 3).
-  Regions start `leadMs` before the cursor arrives (OpenScreen eases in over ~1.5 s), hold
-  `holdMs` after the action, merge with the next action when the union still zooms, and
-  otherwise chain so OpenScreen pans instead of zooming out and in. Scrolls and navigation end
-  a zoom. The focus is converted to OpenScreen's stage coordinates (padding included) and
-  clamped so a zoomed view never shows wallpaper.
-- **Anchors**: put `data-demoreel-zoom` on a container to zoom onto the container whenever an
-  action targets something inside it (`="2"` forces depth 2, `="off"` disables zoom there).
-- **Trim idle** (`trimIdle: true` or `--trim-idle`): stretches with no action, cursor motion,
-  caption, zoom transition or visual change are cut to `keepMs` with OpenScreen trim regions
-  (or sped up with `mode: "speed"`). `timeline.json` keeps recording times; `marks.json`
-  uses output times.
-- **Captions** sit at the bottom unless that would cover a target active at the time; then
-  they move to the top (`look.captionPosition: "auto"`, or force `"top"` / `"bottom"`).
-
-## Agent loop & MCP server
-
-`timeline.json` + `marks.json` make the output checkable without watching the video:
-`demoreel sheet out/<name>` runs `framesheet inspect <video> --marks marks.json` (framesheet
-on PATH, in `node_modules`, or via `uvx framesheet`) which draws clicks, targets, zooms and
-captions onto the tiles and flags e.g. captions covering a target. Use `demoreel frame out/<name> 12.5`
-to pull a single full-resolution PNG when inspecting dense UI, and iterate with `demoreel rezoom`
-(no re-recording) and `demoreel render`.
-
-### MCP server (Claude Desktop, Cursor, Antigravity, Contexter, etc.)
-
-demoreel ships an official MCP server (`@modelcontextprotocol/server`) over stdio that returns
-inline PNG screenshots, contact sheets, and full-res frames plus live render progress notifications:
+Usa la estructura `mcpServers` (Claude Desktop: `claude_desktop_config.json`; Cursor:
+`~/.cursor/mcp.json` o `.cursor/mcp.json`; Antigravity: su configuración de MCP):
 
 ```json
 {
@@ -267,30 +167,454 @@ inline PNG screenshots, contact sheets, and full-res frames plus live render pro
 }
 ```
 
-Tools exposed: `doctor`, `inspect_page`, `dry_run_scenario`, `run_scenario`, `rezoom`,
-`inspect_frame`, and `export_gif`.
+### Claude Code
 
-### Agent skill
+```bash
+claude mcp add demoreel -- npx -y @phil65/demoreel mcp
+```
 
-Install the bundled skill ([skills/demoreel/SKILL.md](skills/demoreel/SKILL.md)) into Claude Code,
-Cursor, Codex, or Antigravity:
+### OpenCode
+
+La forma más simple es dejar que OpenCode escriba la configuración:
+
+```bash
+opencode mcp add demoreel -- npx -y @phil65/demoreel mcp
+opencode mcp list
+```
+
+O configúralo a mano en `opencode.json` / `opencode.jsonc` (OpenCode V2):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "demoreel": {
+        "type": "local",
+        "command": ["npx", "-y", "@phil65/demoreel", "mcp"]
+      }
+    }
+  }
+}
+```
+
+> En versiones anteriores de OpenCode, el servidor se declara directamente bajo `mcp`
+> (`"mcp": { "demoreel": { "type": "local", "command": [...], "enabled": true } }`). El comando
+> `opencode mcp add` genera el formato correcto para tu versión.
+
+### Desde este repositorio (sin publicar)
+
+Compila y apunta el comando a `dist/cli.js`:
+
+```bash
+npm run build
+```
+
+```json
+{
+  "mcpServers": {
+    "demoreel": {
+      "command": "node",
+      "args": ["/ruta/absoluta/a/demoreel/dist/cli.js", "mcp"]
+    }
+  }
+}
+```
+
+Para OpenCode con build local:
+
+```bash
+opencode mcp add demoreel -- node /ruta/absoluta/a/demoreel/dist/cli.js mcp
+```
+
+### Herramientas MCP
+
+| tool | qué hace |
+| --- | --- |
+| `doctor` | Verifica Chromium, ffmpeg, GPU y framesheet. |
+| `inspect_page` | Devuelve el árbol ARIA (YAML) y una captura PNG de una URL, o hace dry-run de un escenario y muestra el estado final o el fallo. Acepta `site` para cargar la sesión de un sitio guardado. |
+| `dry_run_scenario` | Ejecuta el escenario en modo rápido (sin sleeps, ffmpeg ni archivos) para validar selectores y acciones. |
+| `run_scenario` | Graba, compone, renderiza el MP4 (y GIF opcional) y devuelve el contact sheet inline. Acepta `site`, overrides de voz (`fish`), música, FPS, calidad y `render: false`. |
+| `rezoom` | Recalcula zooms, recortes, keycaps y marcas desde `timeline.json`, sin volver a grabar. |
+| `inspect_frame` | Extrae un frame PNG a resolución completa en un segundo exacto. |
+| `export_gif` | Exporta un GIF optimizado con paleta de dos pasadas. |
+| `list_fish_voices` | Busca voces de Fish Audio (biblioteca pública o tus voces con `self: true`). |
+| `merge_clips` | Concatena clips en un MP4 continuo, fusiona subtítulos y genera contact sheet. |
+| `list_saved_sites` | Lista sitios guardados y si tienen contraseña o sesión. Nunca devuelve contraseñas. |
+| `login_saved_site` | Inicia sesión headless con las credenciales guardadas y cachea las cookies de sesión. |
+
+### Loop de agente
+
+1. `inspect_page` (URL o escenario) para descubrir selectores reales.
+2. Escribir o ajustar el `*.scenario.ts`.
+3. `dry_run_scenario` para validar todo en segundos.
+4. `run_scenario` para grabar y renderizar.
+5. Revisar el contact sheet con `inspect_frame` o `demoreel sheet`.
+6. `rezoom` y volver a renderizar si hace falta.
+7. `merge_clips` para unir los módulos.
+
+Instala la skill incluida en Claude Code, Cursor, Codex o Antigravity:
 
 ```bash
 npx skills add phil65/demoreel
 ```
 
-## Limitations
+## Fish Audio (voces)
 
-- **No HiDPI capture**: Chromium's screencast delivers frames in CSS pixels and ignores
-  `deviceScaleFactor`. Use `cssZoom` (pages you control) or a larger viewport for crisp text.
-- **Real-time recording**: a scenario takes as long as the video (plus encode and render).
-- **GPU recommended** for rendering (see above).
-- On Linux the OpenScreen GUI's preview does not show the cursor overlay for imported projects;
-  the export (and demoreel's render) does.
-- Audio, webcam overlays and multi-tab recordings are not supported.
+La narración usa `@phil65/anyvoice` y por defecto funciona con **Edge TTS gratis**, sin API keys.
+Fish Audio es opcional y aporta voces clonadas o de la biblioteca con calidad de estudio.
 
-## License
+### Configurar
 
-MIT. The prebuilt renderer bundles unmodified [OpenScreen](https://github.com/siddharthvaddem/openscreen)
-code (MIT) and npm packages listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)
-(licence texts in `licenses/`).
+1. Consigue una API key en [fish.audio](https://fish.audio).
+2. Guárdala en Studio → **API Key & Config**, o expórtala como `FISH_API_KEY`.
+3. Elige la voz en Studio → **Voces Fish Audio** (búsqueda, preview y selección), o consulta
+   `list_fish_voices` desde tu agente.
+4. Usa el `reference_id` de la voz en el escenario:
+
+```ts
+export default defineScenario({
+	name: "checkout",
+	voice: {
+		provider: "fish",
+		voice: "<reference_id>",
+		model: "s3-pro",
+		speed: 1.05,
+		latency: "normal", // "balanced" responde más rápido
+		captions: "vtt",
+	},
+	async run(scene) {
+		await scene.goto("https://tu-app.com/");
+		await scene.say("Bienvenido. Veamos lo fácil que es cobrar.");
+	},
+});
+```
+
+También puedes sobrescribir la voz o el modelo sin editar el escenario:
+
+```bash
+demoreel run demo.scenario.ts --voice-provider fish --voice <reference_id> --voice-model s3-pro
+```
+
+### Variables de entorno
+
+| variable | uso |
+| --- | --- |
+| `FISH_API_KEY` / `FISH_AUDIO_API_KEY` | API key de Fish Audio. |
+| `FISH_VOICE_ID` / `FISH_REFERENCE_ID` | Voz por defecto (reference ID). |
+| `FISH_MODEL` | Modelo por defecto (por ejemplo `s3-pro`). |
+| `FISH_BASE_URL` | Endpoint alternativo de la API. |
+
+La API key, la voz y el modelo también se guardan en `~/.config/demoreel/config.json` (modo
+`0600`). Los audios sintetizados se cachean por SHA-256 en `.demoreel/voice-cache/`, así que
+re-ejecutar un escenario solo sintetiza las líneas que cambiaron.
+
+## Sitios guardados y logins
+
+Guarda un sitio una sola vez en Studio → **Sitios & Accesos**. Después puedes reutilizar su
+sesión en grabaciones, inspecciones y agentes sin poner credenciales en el código.
+
+- **Login automático:** completa correo y contraseña en un Chromium headless y guarda las
+  cookies.
+- **Login manual:** abre una ventana visible para resolver 2FA, OAuth o CAPTCHA.
+- **Uso en un escenario:** declara `site` para que demoreel cargue las cookies guardadas:
+
+```ts
+export default defineScenario({
+	name: "mi-demo",
+	site: "mi-sitio", // ID o nombre guardado en Demoreel Studio
+	async run(scene) {
+		await scene.goto("https://app.mi-sitio.com/");
+		// ...
+	},
+});
+```
+
+- **Login dentro del escenario (fuera de cámara):** `await scene.loginWithSite("mi-sitio")`
+  completa el formulario y guarda la sesión antes de empezar a grabar.
+- **Desde MCP:** `list_saved_sites` muestra los sitios disponibles (sin contraseñas) y
+  `login_saved_site` guarda la sesión. Las tools `inspect_page`, `dry_run_scenario` y
+  `run_scenario` aceptan el parámetro `site`.
+- **Alternativa por archivo:** `demoreel login <url>` guarda un `storageState` (por defecto
+  `.demoreel/auth.json`) y se pasa con `--state .demoreel/auth.json`.
+
+Los sitios y sesiones viven en `~/.config/demoreel/`; los archivos se escriben con permisos
+`0600` y las contraseñas nunca se devuelven por MCP ni se incluyen en el escenario, los logs o el
+video. Agrega `.demoreel/` a tu `.gitignore` si usas archivos de sesión locales.
+
+## Unificar clips
+
+Para recorridos de varios módulos, demoreel puede unir los clips en un solo video:
+
+```bash
+# carpetas de salida o MP4, en orden
+demoreel merge out/intro out/caja out/stock --name demo-completa
+
+# también acepta archivos MP4 sueltos
+demoreel merge out/intro/intro.mp4 out/caja/caja.mp4 --out out/demo-completa.mp4
+```
+
+`demoreel merge` escribe `out/<nombre>/<nombre>.mp4`, un `.vtt` combinado con los tiempos de cada
+clip y un contact sheet. Si todos los clips tienen el mismo tamaño y disposición de audio, usa
+stream-copy (rápido y sin pérdida); si no, normaliza resolución, FPS y audio con ffmpeg. También
+está disponible como `merge_clips` en MCP y como **Unificar clips** en Studio.
+
+## Instalación
+
+```bash
+npm install -D @phil65/demoreel playwright
+npx playwright install chromium      # Linux CI: npx playwright install --with-deps chromium
+# ffmpeg con libx264 en PATH (o DEMOREEL_FFMPEG=/ruta/a/ffmpeg):
+sudo apt install ffmpeg              # macOS: brew install ffmpeg
+npx @phil65/demoreel doctor          # verifica Chromium, ffmpeg, GPU y framesheet
+```
+
+- Node >= 20.11 o Bun. Los escenarios TypeScript corren nativamente en Bun y en Node >= 22.18
+  (type stripping; solo sintaxis erasable). En Node más viejo instala `tsx` o `jiti` junto al
+  escenario (demoreel los detecta) o escribe el escenario como `.mjs`. En un paquete sin
+  `"type": "module"`, nombra los escenarios TypeScript `*.mts`.
+- `playwright` (o `playwright-core`) es una peer dependency; demoreel usa su Chromium.
+- **GPU recomendada.** El render corre el pipeline WebGL (Pixi) + WebCodecs de OpenScreen en
+  Chromium headless. demoreel detecta un backend GL por hardware (Vulkan/GL en Linux, Metal en
+  macOS, D3D11 en Windows) y cae a SwiftShader con un aviso. Números aproximados para un demo de
+  17 s: 1080p30 (default) ~77 s en una GPU AMD integrada, 1080p60 ~130 s, 720p30 ~35 s; el render
+  por software es 10-20x más lento (sirve para borradores 640x360 y CI, no para 1080p).
+- **Intel QuickSync / VA-API (opcional):** agrega `--vaapi` a `run`, `render` o `rezoom` para
+  componer con `h264_vaapi` y ffmpeg. Usa `/dev/dri/renderD128`; si no existe, cae a x264. Es
+  notablemente más rápido y mantiene la CPU fría en laptops.
+
+### Desde el repositorio
+
+```bash
+git clone https://github.com/phil65/demoreel.git
+cd demoreel
+npm ci
+npx playwright install chromium
+npm run build
+node dist/cli.js doctor
+node dist/cli.js run examples/local-demo.ts --out out/local
+```
+
+Con Bun puedes ejecutar la CLI sin compilar la librería (`bun src/cli.ts run ...`), pero el
+bundle del renderer (`npm run build:renderer`) sigue siendo necesario.
+
+## CLI
+
+```
+demoreel run <scenario.ts|js>     graba, escribe el proyecto, renderiza el MP4 y el contact sheet
+    --out DIR  --[no-]render  --[no-]sheet  --gif  --dry-run  --state FILE
+    --fps 30  --quality medium|good|source  --[no-]gpu  --vaapi  --trim-idle
+    --speed 1.5  --viewport 1280x720  --headed  -n 12  --framesheet auto|off  -v
+    --voice-provider edge|openai|elevenlabs|gemini|cartesia|deepgram|fish
+    --voice ID  --voice-model MODEL  --no-voice
+    --music PATH|URL  --music-provider elevenlabs|gemini  --music-prompt TEXT  --no-music
+demoreel studio                   abre la app local (monitor, timeline, clips, voces, config)
+    --port 4321  --dir out  --open
+demoreel merge <clip1> <clip2> [...]
+    --out PATH  --name NAME  --[no-]sheet
+demoreel inspect <url|scenario>   snapshot ARIA (+ screenshot opcional) de una página o del final de un escenario
+    --screenshot FILE  --state FILE  --viewport 1280x800  --headed
+demoreel login <url>              inicia sesión en Chromium visible y guarda storageState (.demoreel/auth.json)
+    --state FILE  --viewport 1280x800
+demoreel render <proyecto.openscreen> [--out FILE.mp4 --fps --quality --[no-]gpu --vaapi]
+    --music ... --music-provider ... --music-prompt ... --no-music
+demoreel rezoom <outdir>          recalcula zooms / cortes / keycaps / marcas desde timeline.json
+    --max-depth 4  --lead 350  --hold 800  --no-auto-zoom  --options JSON
+    --trim-idle  --idle-options '{"minMs":1500,"keepMs":600,"mode":"speed"}'  --show-keys  --render  --vaapi
+demoreel validate <proyecto>      validateProjectData / normalizeProjectEditor de OpenScreen
+demoreel sheet <video|outdir>     framesheet inspect --marks marks.json, o tiles con ffmpeg
+demoreel frame <video|outdir> <seg> [--out FILE.png]  extrae un PNG full-res para revisar
+demoreel gif <video|outdir>       [--out FILE.gif --width 960 --fps 12]  GIF optimizado para README
+demoreel mcp                      inicia el servidor MCP oficial por stdio
+demoreel init [dir] [--name NAME --url URL --js --force]   genera un escenario de ejemplo (+ una demo app)
+demoreel doctor                   chequeo de entorno
+```
+
+Cada ejecución escribe en `out/<nombre>/`:
+
+| archivo | qué es |
+| --- | --- |
+| `<nombre>.mp4` | El video renderizado (con audio AAC cuando usas `scene.say()` o música). |
+| `<nombre>.vtt` | Subtítulos WebVTT alineados al video final (cuando hay voz). |
+| `<nombre>.openscreen` | Proyecto OpenScreen v2: ábrelo en la app de OpenScreen para ajustar a mano y luego usa `demoreel render`. |
+| `recording.mp4` + `.cursor.json` | Grabación CFR cruda y telemetría del cursor (formato sidecar de OpenScreen). |
+| `timeline.json` | Qué pasó y cuándo: acciones, cajas objetivo, zooms, recortes, captions y tiempos. |
+| `marks.json` | Lo mismo en el formato de [framesheet](https://github.com/phil65/framesheet/blob/main/schema/marks.schema.json), en coordenadas del video renderizado. |
+| `framesheet/` o `<nombre>.sheet.png` | Contact sheet para revisar sin mirar el video. |
+
+Studio detecta automáticamente estos directorios en `out/` (y en `--dir`) y los muestra en la
+barra de clips. Los videos unificados no tienen `timeline.json`, pero quedan registrados como
+clips para reproducir y volver a generar su sheet.
+
+## API de escena
+
+| método | qué hace |
+| --- | --- |
+| `goto(url)` | Navega (la primera llamada inicia la grabación). |
+| `loginWithSite(siteIdOrName, { waitAfterMs, saveSession })` | Inicia sesión fuera de cámara con un sitio guardado en Studio y reutiliza/guarda su sesión. |
+| `click(target, { zoom, label, navigates })` | Viaje de cursor eased, apunta, hace clic; por defecto hace zoom. |
+| `select(target, value, { zoom, label })` | Se mueve a un `<select>` y elige una opción limpiamente. |
+| `drag(from, to \| { dx, dy }, { duration, zoom })` | Arrastre a 60 Hz con seguimiento de cursor (canvas 3D, sliders, drag-and-drop). |
+| `type(target, text, { clear, zoom })` | Hace clic en un campo y escribe con timing humano. |
+| `hover(target, { dwell, zoom })` | Se mueve y descansa (sin zoom salvo que lo pidas). |
+| `moveTo(target \| {x, y})` | Mueve el cursor, nada más. |
+| `scroll(target \| { by: px })` | Scroll suave (de la página o del contenedor del target). |
+| `press(key, { show, duration })` | Atajo de teclado (sintaxis de Playwright); keycap HUD opcional. |
+| `pause(ms)` | Espera. |
+| `caption(text, { duration, wait, animation })` | Caption overlay (anotación de texto de OpenScreen, nítida en cualquier zoom; animaciones `fade` / `rise` / `pop` / `typewriter`). |
+| `say(text, [opts], [fn])` | Narración con `@phil65/anyvoice` (Edge TTS gratis por defecto, OpenAI, ElevenLabs, Gemini, Cartesia, Deepgram) o Fish Audio nativo (`provider: "fish"`, `FISH_API_KEY`); soporta `say(text, async (cue) => { await cue.at("palabra"); ... })` y subtítulos `.vtt`. |
+| `zoom(target, { depth, duration, context, wait })` | Zoom explícito (tier entero `1..6`: 1.25x..5x) que sobrescribe los zooms automáticos. |
+| `highlight(target, { duration, color, dim, badge, zoom })` | Contorno con spotlight opcional y badge de llamada. |
+| `blur(target, { type, shape, intensity, mode, duration })` | Desenfoca o pixela (`type: "mosaic"`) UI sensible (alias `redact()`; los blurs DOM siguen scroll y zoom; por defecto `"end"`). |
+| `arrow(target, { direction, color, duration })` | Dibuja una flecha vectorial nítida proyectada por la cámara de OpenScreen. |
+| `image(src, { x, y, width, height, duration })` | Superpone una imagen local PNG/JPG/SVG/WebP o `data:image/...` en el canvas renderizado. |
+
+`target` es una especificación accesible y estructurada (`{ role, name?, exact?, nth? }`,
+`{ label, exact?, nth? }`, `{ placeholder, exact?, nth? }`, `{ text, exact?, nth? }`,
+`{ testId, nth? }`, `{ css, nth? }`), un selector CSS/Playwright o un `Locator`. Por ejemplo:
+`scene.click({ role: "button", name: "Guardar" })`. Se usa el primer match visible (o el `nth`
+visible indicado) y se scrollea a la vista si hace falta; los targets estructurados generan
+labels legibles por defecto en `timeline.json` y `marks.json`. `scene.page` es la página cruda de
+Playwright.
+
+Opciones de escenario: `viewport`, `cssZoom` (texto más nítido: layout a menor tamaño y escala),
+`serve` (directorio estático servido en `ctx.baseUrl`, para usar `scene.goto("/")`),
+`redact` (selectores CSS desenfocados antes del frame 0), `storageState` (JSON de Playwright,
+relativo al archivo del escenario), `site` (ID/nombre de un sitio guardado en Studio, carga su
+sesión automáticamente), `colorScheme`, `seed`, `pacing`
+(`speed`, `beforeAction`, `afterClick`, `typeDelay`, ...), `zoom` (`maxDepth`, `leadMs`,
+`holdMs`, `auto`, ...), `look`
+(`wallpaper`, `padding`, `borderRadius`, `shadowIntensity`, `showBlur`, `crop`, `aspectRatio`,
+`captionPosition`, `captionFontSize`, `captionAnimation`, `showKeys`, `watermark`), `cursor`
+(`size`, `clickBounce`, `smoothing`, `motionBlur`, `show`), `clickRipple`, `trimIdle`
+(`true` o `{ minMs, keepMs, mode, speed, ignoreFrames }`),
+`voice` (`{ provider: "edge" | "openai" | "elevenlabs" | "gemini" | "cartesia" | "deepgram" | "fish", voice, model, language, speed, pitch, volume, instructions, latency, temperature, topP, sampleRate, gapMs, padMs, captions: "vtt" | "burned" | "off", cacheDir }`),
+`music` (`"./bed.mp3"`, `"https://..."`, o `{ src?, provider?: "elevenlabs" | "gemini", prompt?, model?, instrumental?, volume?, duck?, fadeInMs?, fadeOutMs?, loop?, startOffsetMs?, cacheDir? }`).
+
+### Narración (`scene.say`)
+
+Agrega voz sincronizada sin API keys (por defecto Edge Neural TTS vía `@phil65/anyvoice`, con
+caché SHA-256 en disco para que re-ejecutar solo sintetice las líneas editadas):
+
+```ts
+export default defineScenario({
+	name: "checkout",
+	voice: { provider: "edge", voice: "es-AR-TomasNeural", speed: 1.05 },
+	async run(scene) {
+		await scene.goto("http://localhost:3000/");
+		// Beat independiente: espera automáticamente la duración exacta del audio
+		await scene.say("Bienvenido. Veamos cómo pagar en dos clics.");
+		// Narra mientras actúa: espera si las acciones terminan antes que la voz, sin superponer
+		await scene.say("Elige el plan Pro y toca Pagar.", async (cue) => {
+			await cue.at("Pro", -150);
+			await scene.select({ label: "Plan" }, "pro");
+			await cue.at("Pagar", -150);
+			await scene.click({ role: "button", name: "Pagar" });
+		});
+	},
+});
+```
+
+- `demoreel run --dry-run` calienta la caché de voz e informa la duración de cada cue antes de
+  grabar.
+- `trimIdle` protege cada cue de voz al recortar silencios muertos.
+- `demoreel render` / `demoreel rezoom --render` copian el stream H.264 de OpenScreen
+  (`-c:v copy`), mezclan los cues en AAC en los tiempos post-recorte y escriben `<nombre>.vtt`.
+- Puedes cambiar proveedor o voz sin editar el escenario:
+  `--voice-provider fish --voice <reference_id> --voice-model s3-pro` o `--no-voice`.
+
+### Música de fondo (`music`)
+
+Agrega una pista local, una URL HTTP(S) cacheada o un bed instrumental generado por IA
+(ElevenLabs Music con `ELEVENLABS_API_KEY` o Google Lyria con `GEMINI_API_KEY`). La pista se
+loopea/recorta a la duración del video, hace fade in/out y **baja automáticamente (ducking) bajo
+los cues de `scene.say()`** en el mismo paso de ffmpeg con `-c:v copy`:
+
+```ts
+export default defineScenario({
+	name: "launch",
+	// Archivo o URL (cacheada en disco):
+	music: { src: "./bed.mp3", volume: 0.18, duck: 0.3, fadeInMs: 800, fadeOutMs: 1500 },
+	// O generada por IA (caché SHA-256 por prompt + bucket de 5 s):
+	// music: { provider: "elevenlabs", prompt: "minimal upbeat lo-fi synth, instrumental" },
+	// music: { provider: "gemini", prompt: "warm clean acoustic tech background" },
+	async run(scene) { /* ... */ },
+});
+```
+
+Override por CLI o MCP sin editar el escenario: `--music ./bed.mp3`,
+`--music-provider elevenlabs --music-prompt "..."` o `--no-music` (funciona en `run` y `render`).
+
+Biblioteca: `recordScenario`, `dryRunScenario`, `resolveStorageState`, `deriveZoomRegions`,
+`deriveIdleRegions`, `buildProject`, `buildCursorData`, `buildMarks`, `renderProject`,
+`validateProject`, `rezoom`, `reviewSheet`, `extractFrame`, `exportGif`, `mergeClips`,
+`startStudio`, `autoLoginSite`, `manualLoginSite`, `searchFishVoices`, `createMcpServer`, todas
+tipadas (`dist/index.d.ts`).
+
+### Inspeccionar antes de escribir el escenario
+
+Antes de grabar, inspecciona una URL para ver su árbol ARIA (y opcionalmente guardar un PNG) y
+elegir targets exactos por role/name o texto sin adivinar:
+
+```bash
+npx @phil65/demoreel inspect https://tu-app.com --screenshot page.png
+```
+
+Luego valida el escenario con un dry-run rápido (sin sleeps, animación de cursor, ffmpeg ni
+archivos de salida):
+
+```bash
+npx @phil65/demoreel inspect demo.scenario.ts --screenshot end.png   # dry-run + ARIA del estado final
+npx @phil65/demoreel run demo.scenario.ts --dry-run                  # dry-run con resumen por acción
+```
+
+Si un paso falla, `demoreel inspect` indica qué acción falló y sigue imprimiendo el snapshot ARIA
+(y escribe `--screenshot`) en el momento del fallo.
+
+## Cómo se derivan el cursor y el zoom
+
+- **Cursor:** cada acción de Scene mueve el mouse real por una curva Bézier eased, ligeramente
+  arqueada (duración según la ley de Fitts, jitter con seed, así que re-ejecutar produce el mismo
+  movimiento). Las posiciones se muestrean a ~60 Hz en el reloj de grabación (timestamps de los
+  frames del screencast CDP) con el tipo de cursor (flecha / pointer / text según el CSS del
+  elemento) y los eventos de clic, y se escriben como telemetría de cursor de OpenScreen.
+  OpenScreen dibuja el cursor en el export (smoothing, click bounce, motion blur), por eso se
+  mantiene nítido bajo zoom.
+- **Zoom:** cada clic / type (y hover con `zoom: true`) registra la caja del target. La
+  profundidad es el nivel más profundo de los seis de OpenScreen (1.25x a 5x) en el que la caja
+  todavía ocupa el 80% del ancho y el 50% del alto de la vista (limitado por `zoom.maxDepth`,
+  default 3). Las regiones empiezan `leadMs` antes de que llegue el cursor (OpenScreen hace ease
+  in en ~1.5 s), se mantienen `holdMs` después de la acción, se fusionan con la siguiente acción
+  cuando la unión sigue haciendo zoom y, si no, encadenan para que OpenScreen haga pan en lugar
+  de alejarse y acercarse. Scroll y navegación terminan un zoom. El foco se convierte a
+  coordenadas de stage de OpenScreen (con padding) y se clampa para que el zoom nunca muestre
+  wallpaper.
+- **Anchors:** pon `data-demoreel-zoom` en un contenedor para hacer zoom sobre él cuando una
+  acción apunta a algo adentro (`="2"` fuerza profundidad 2, `="off"` desactiva el zoom ahí).
+- **Recorte de inactividad** (`trimIdle: true` o `--trim-idle`): los tramos sin acción,
+  movimiento de cursor, caption, transición de zoom o cambio visual se recortan a `keepMs` con
+  regiones de recorte de OpenScreen (o se aceleran con `mode: "speed"`). `timeline.json` conserva
+  los tiempos de grabación; `marks.json` usa tiempos del video final.
+- **Captions:** van abajo salvo que tapen un target activo en ese momento; en ese caso suben
+  arriba (`look.captionPosition: "auto"`, o fuerza `"top"` / `"bottom"`).
+
+## Limitaciones
+
+- **Sin captura HiDPI:** el screencast de Chromium entrega frames en píxeles CSS e ignora
+  `deviceScaleFactor`. Usa `cssZoom` (páginas que controlas) o un viewport más grande para texto
+  nítido.
+- **Grabación en tiempo real:** un escenario tarda lo que dura el video (más encode y render).
+- **GPU recomendada** para renderizar; `--vaapi` acelera el render en Intel QuickSync cuando
+  `/dev/dri/renderD128` está disponible.
+- En Linux, la vista previa de la GUI de OpenScreen no muestra el overlay del cursor para
+  proyectos importados; el export (y el render de demoreel) sí.
+- No se captura audio del sistema ni de la aplicación: la voz y la música se agregan por TTS y
+  muxing. Webcam, overlays de cámara y grabaciones multi-pestaña no están soportados.
+- Studio está pensado para correr en tu máquina (loopback). Para exponerlo, usa
+  `DEMOREEL_STUDIO_TOKEN`.
+
+## Licencia
+
+MIT. El renderer precompilado incluye código sin modificar de
+[OpenScreen](https://github.com/siddharthvaddem/openscreen) (MIT) y paquetes npm listados en
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (textos de licencia en `licenses/`).
