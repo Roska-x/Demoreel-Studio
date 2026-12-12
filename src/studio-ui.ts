@@ -1355,8 +1355,8 @@ export function renderStudioHtml(): string {
             <label for="opt-quality">Calidad</label>
             <select id="opt-quality">
               <option value="medium">720p (rápido)</option>
-              <option value="good" selected>1080p (pro)</option>
-              <option value="source">Original</option>
+              <option value="good">1080p (pro)</option>
+              <option value="source" selected>Original / Máxima (source)</option>
             </select>
           </div>
         </div>
@@ -1443,7 +1443,8 @@ export function renderStudioHtml(): string {
       <div class="voices-row">
         <input type="text" id="voice-search" class="search-input" placeholder="Buscar voces en Fish Audio (ej. argentino, rioplatense, locutor, comercial)..." />
         <select id="voice-model-select" title="Modelo de Fish Audio">
-          <option value="s3-pro">s3-pro (Recomendado)</option>
+          <option value="s2.1-pro-free">s2.1-pro-free (Gratis / Sin crédito)</option>
+          <option value="s3-pro">s3-pro (Pro pago)</option>
           <option value="s2.1-pro">s2.1-pro</option>
           <option value="s2-pro">s2-pro</option>
           <option value="s1">s1</option>
@@ -1509,6 +1510,7 @@ export function renderStudioHtml(): string {
         <div class="field">
           <label for="cfg-model">Modelo Fish Audio</label>
           <select id="cfg-model">
+            <option value="s2.1-pro-free">s2.1-pro-free (Gratis / Sin crédito)</option>
             <option value="s3-pro">s3-pro (default Pro)</option>
             <option value="s2.1-pro">s2.1-pro</option>
             <option value="s2-pro">s2-pro</option>

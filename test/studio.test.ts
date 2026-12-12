@@ -182,4 +182,42 @@ describe("demoreel studio server", () => {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
 	});
+
+	it("enforces access token via Bearer header or one-time ?token= cookie when configured", async () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demoreel-studio-auth-"));
+		process.env.XDG_CONFIG_HOME = tmp;
+		const token = "secret-colab-token-123";
+		const studio = await startStudio({ port: 0, scanDir: tmp, token });
+		try {
+			const unauth = await fetch(`${studio.url}/api/state`);
+			expect(unauth.status).toBe(401);
+
+			const wrong = await fetch(`${studio.url}/api/state`, {
+				headers: { Authorization: "Bearer wrong-token" },
+			});
+			expect(wrong.status).toBe(401);
+
+			const bearer = await fetch(`${studio.url}/api/state`, {
+				headers: { Authorization: `Bearer ${token}` },
+			});
+			expect(bearer.status).toBe(200);
+
+			const login = await fetch(`${studio.url}/?token=${encodeURIComponent(token)}`, {
+				redirect: "manual",
+			});
+			expect(login.status).toBe(302);
+			expect(login.headers.get("location")).toBe("/");
+			const cookie = login.headers.get("set-cookie") ?? "";
+			expect(cookie).toContain("demoreel_token=");
+			expect(cookie).toContain("HttpOnly");
+
+			const withCookie = await fetch(`${studio.url}/api/state`, {
+				headers: { Cookie: cookie.split(";")[0] },
+			});
+			expect(withCookie.status).toBe(200);
+		} finally {
+			await studio.close();
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
 });
