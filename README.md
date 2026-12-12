@@ -74,6 +74,8 @@ grabaciones en vivo lanzadas por cualquier agente MCP o por la CLI, revisar la t
 clip, re-renderizar sin volver a grabar, unificar módulos, buscar voces de Fish Audio y
 administrar accesos a sitios.
 
+![Demoreel Studio: monitor en vivo, timeline interactiva, ajustes de zoom y clips](brave_screenshot.png)
+
 ### Levantar la app
 
 ```bash
