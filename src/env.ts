@@ -3,6 +3,9 @@
  * exactly how to fix the problem.
  */
 import { spawn, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { Browser, BrowserType, LaunchOptions } from "playwright";
 
 export class DemoreelError extends Error {
@@ -39,14 +42,56 @@ export function loadChromium(): Promise<BrowserType> {
 	return chromiumPromise;
 }
 
+/** Finds an explicit Chromium override or the newest cached Playwright Chromium binary on disk. */
+function findFallbackChromium(): string | undefined {
+	const explicit = process.env.DEMOREEL_CHROMIUM || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+	if (explicit && fs.existsSync(explicit)) return explicit;
+	const cacheRoot =
+		process.env.PLAYWRIGHT_BROWSERS_PATH ||
+		(process.platform === "darwin"
+			? path.join(os.homedir(), "Library", "Caches", "ms-playwright")
+			: path.join(os.homedir(), ".cache", "ms-playwright"));
+	if (!fs.existsSync(cacheRoot)) return undefined;
+	const dirs = fs
+		.readdirSync(cacheRoot)
+		.filter((d) => /^chromium-\d+$/.test(d))
+		.sort((a, b) => Number(b.slice(9)) - Number(a.slice(9)));
+	const relCandidates =
+		process.platform === "darwin"
+			? [
+					"chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+					"chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+				]
+			: process.platform === "win32"
+				? ["chrome-win64/chrome.exe", "chrome-win/chrome.exe"]
+				: ["chrome-linux64/chrome", "chrome-linux/chrome"];
+	for (const d of dirs) {
+		for (const rel of relCandidates) {
+			const candidate = path.join(cacheRoot, d, rel);
+			if (fs.existsSync(candidate)) return candidate;
+		}
+	}
+	return undefined;
+}
+
 /** Launches headless Chromium, turning Playwright's install errors into actionable ones. */
 export async function launchChromium(opts: LaunchOptions = {}): Promise<Browser> {
 	const chromium = await loadChromium();
+	const explicit = process.env.DEMOREEL_CHROMIUM || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+	const launchOpts: LaunchOptions = {
+		headless: true,
+		...(explicit && !opts.executablePath ? { executablePath: explicit } : {}),
+		...opts,
+	};
 	try {
-		return await chromium.launch({ headless: true, ...opts });
+		return await chromium.launch(launchOpts);
 	} catch (e) {
 		const msg = (e as Error).message ?? String(e);
 		if (/Executable doesn't exist|browserType\.launch: .*not found|Please run the following command/i.test(msg)) {
+			const fallback = !launchOpts.executablePath ? findFallbackChromium() : undefined;
+			if (fallback) {
+				return await chromium.launch({ ...launchOpts, executablePath: fallback });
+			}
 			throw new DemoreelError("Chromium for Playwright is not installed.", INSTALL_CHROMIUM);
 		}
 		if (/error while loading shared libraries|Host system is missing dependencies/i.test(msg)) {

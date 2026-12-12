@@ -5,12 +5,14 @@ import type { Browser, BrowserContext, Page } from "playwright";
 import { type ComposeResult, compose } from "./compose.ts";
 import { checkFfmpeg, DemoreelError, launchChromium } from "./env.ts";
 import type { IdleOptions } from "./idle.ts";
+import { emitLiveEvent, registerClip, updateLiveStatus } from "./live.ts";
 import { type MusicInput, normalizeMusicConfig } from "./music.ts";
 import { type LookOptions, resolveImageDataUrl } from "./project.ts";
 import { ScreencastRecorder } from "./recorder.ts";
 import type { CursorStyle } from "./render.ts";
 import { type ClickRippleOptions, type PacingOptions, Scene, type SceneClock } from "./scene.ts";
 import { type StaticServer, serveStatic } from "./server.ts";
+import { resolveSiteSession } from "./sites.ts";
 import type { ActionRecord, RecordingResult, Viewport, VoiceCue } from "./types.ts";
 import type { VoiceConfig } from "./voice.ts";
 import type { ZoomOptions } from "./zoom.ts";
@@ -36,6 +38,8 @@ export interface Scenario {
 	serve?: string;
 	/** Saved Playwright storageState JSON file (relative to the scenario file, like `serve`). */
 	storageState?: string;
+	/** Saved site ID/name from `demoreel studio` (`~/.config/demoreel/config.json`) — automatically loads its session cookies. */
+	site?: string;
 	colorScheme?: "light" | "dark";
 	/** Seed for the cursor-path jitter (same seed => same motion). */
 	seed?: number;
@@ -154,9 +158,12 @@ function mergeScenario(input: Scenario, overrides?: Partial<Omit<Scenario, "run"
 async function openScenarioSession(input: Scenario, opts: SessionOptions): Promise<ScenarioSession> {
 	const scenario = mergeScenario(input, opts.overrides);
 	const baseDir = opts.scenarioFile ? path.dirname(path.resolve(opts.scenarioFile)) : process.cwd();
-	const storageState = opts.storageState
+	let storageState = opts.storageState
 		? resolveStorageState(opts.storageState, process.cwd())
 		: resolveStorageState(scenario.storageState, baseDir);
+	if (!storageState && scenario.site) {
+		storageState = resolveSiteSession(scenario.site).storageState;
+	}
 
 	let server: StaticServer | null = null;
 	if (scenario.serve) {
@@ -221,6 +228,25 @@ export async function recordScenario(input: Scenario, opts: RecordOptions = {}):
 	fs.mkdirSync(outDir, { recursive: true });
 	fs.rmSync(framesDir, { recursive: true, force: true });
 
+	updateLiveStatus({
+		phase: "recording",
+		scenario: session.scenario.name,
+		outDir,
+		progress: 5,
+		message: `Grabando "${session.scenario.name}"...`,
+		actionKind: undefined,
+		actionLabel: undefined,
+		zoomDepth: undefined,
+		startedAt: Date.now(),
+	});
+	emitLiveEvent({
+		phase: "recording",
+		scenario: session.scenario.name,
+		kind: "record-start",
+		message: `Inicio de grabación: ${session.scenario.name}`,
+		detail: { outDir, viewport: session.viewport },
+	});
+
 	let recorder: ScreencastRecorder | null = null;
 	let scene: Scene | null = null;
 	try {
@@ -241,6 +267,25 @@ export async function recordScenario(input: Scenario, opts: RecordOptions = {}):
 				clickRipple: session.scenario.clickRipple,
 				voice: session.scenario.voice,
 				voiceOutDir: path.join(outDir, "voice"),
+				onAction: (a) => {
+					const zoomDepth = typeof a.zoom === "object" ? a.zoom.depth : undefined;
+					updateLiveStatus({
+						phase: "recording",
+						scenario: session.scenario.name,
+						outDir,
+						actionKind: a.kind,
+						actionLabel: a.label ?? a.text ?? a.kind,
+						zoomDepth,
+						message: `${a.kind.toUpperCase()}: ${a.label ?? a.text ?? ""}`.trim(),
+					});
+					emitLiveEvent({
+						phase: "recording",
+						scenario: session.scenario.name,
+						kind: `action:${a.kind}`,
+						message: `${a.kind}${a.label ? ` → ${a.label}` : a.text ? ` → "${a.text.slice(0, 60)}"` : ""}`,
+						detail: { startMs: Math.round(a.startMs), endMs: Math.round(a.endMs), zoom: a.zoom ?? false },
+					});
+				},
 			},
 		);
 		const tRun = Date.now();
@@ -251,6 +296,18 @@ export async function recordScenario(input: Scenario, opts: RecordOptions = {}):
 		await scene.pause(Math.max(900, Math.max(lastCaptionEnd, lastVoiceEnd) - scene.now() + 300));
 		timings.scenarioMs = Date.now() - tRun;
 	} catch (e) {
+		updateLiveStatus({
+			phase: "error",
+			scenario: session.scenario.name,
+			outDir,
+			message: `Error grabando: ${(e as Error).message}`,
+		});
+		emitLiveEvent({
+			phase: "error",
+			scenario: session.scenario.name,
+			kind: "record-error",
+			message: (e as Error).message,
+		});
 		await session.close();
 		throw e;
 	}
@@ -263,6 +320,13 @@ export async function recordScenario(input: Scenario, opts: RecordOptions = {}):
 	await session.close();
 
 	const videoPath = path.join(outDir, "recording.mp4");
+	updateLiveStatus({
+		phase: "encoding",
+		scenario: session.scenario.name,
+		outDir,
+		progress: 25,
+		message: `Codificando captura (${frameCount} frames)...`,
+	});
 	const tEnc = Date.now();
 	await rec.encode(videoPath, 30);
 	timings.encodeMs = Date.now() - tEnc;
@@ -270,6 +334,13 @@ export async function recordScenario(input: Scenario, opts: RecordOptions = {}):
 	fs.rmSync(framesDir, { recursive: true, force: true });
 	timings.recordTotalMs = Date.now() - t0;
 
+	updateLiveStatus({
+		phase: "composing",
+		scenario: session.scenario.name,
+		outDir,
+		progress: 35,
+		message: "Calculando zooms, cortes de inactividad y subtítulos...",
+	});
 	const baseDir = opts.scenarioFile ? path.dirname(path.resolve(opts.scenarioFile)) : process.cwd();
 	const composed = compose({
 		name: session.scenario.name,
@@ -295,6 +366,29 @@ export async function recordScenario(input: Scenario, opts: RecordOptions = {}):
 		cursor: session.scenario.cursor,
 		voice: session.scenario.voice,
 		music: session.scenario.music,
+	});
+	emitLiveEvent({
+		phase: "composing",
+		scenario: session.scenario.name,
+		kind: "compose-done",
+		message: `Timeline listo: ${composed.timeline.zoomRegions.length} zooms, ${composed.timeline.trimRegions.length} recortes, ${scene.voiceCues.length} voces`,
+		detail: {
+			zoomRegions: composed.timeline.zoomRegions.length,
+			trimRegions: composed.timeline.trimRegions.length,
+			voiceCues: scene.voiceCues.length,
+			outputDurationMs: composed.timeline.outputDurationMs,
+		},
+	});
+	registerClip({
+		name: session.scenario.name,
+		outDir,
+		projectPath: composed.projectPath,
+		timelinePath: composed.timelinePath,
+		durationMs: composed.timeline.outputDurationMs,
+		zoomCount: composed.timeline.zoomRegions.length,
+		trimCount: composed.timeline.trimRegions.length,
+		voiceCount: scene.voiceCues.length,
+		actionCount: scene.actions.length,
 	});
 	const result: RecordingResult = {
 		videoPath,

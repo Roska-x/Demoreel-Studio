@@ -37,14 +37,18 @@ export {
 export {
 	buildVoiceVtt,
 	chunkVoiceCaptions,
+	createFishVoiceSynthesizer,
 	createVoiceSynthesizer,
 	DEFAULT_VOICE_GAP_MS,
 	DEFAULT_VOICE_PAD_MS,
+	estimateWordTimings,
 	findWordTiming,
+	type FishSynthesizerOptions,
 	formatDryRunVoiceSummary,
 	formatVoiceSummary,
 	lintVoiceCues,
 	muxVoiceTrack,
+	parseWavMetadata,
 	type SayDeliveryOptions,
 	type SynthesizedCue,
 	type VoiceConfig,
@@ -52,6 +56,7 @@ export {
 	VOICE_PROVIDERS,
 	type VoiceProviderName,
 	type VoiceSynthesizer,
+	type WavMetadata,
 } from "./voice.ts";
 export {
 	buildDuckingVolumeExpr,
@@ -91,8 +96,31 @@ export { buildMarks, type Marks, type MarkPoint, type MarkRegion, type MarkSpan,
 export { stageLayout, type StageLayout } from "./layout.ts";
 export { compose, rezoom, readTimeline, type Timeline, TIMELINE_VERSION } from "./compose.ts";
 export { type CursorStyle, type RenderOptions, type RenderResult, renderProject, type ValidationResult, validateProject } from "./render.ts";
+export { renderProjectVaapi } from "./render-vaapi.ts";
 export { contactSheet, extractFrame, findFramesheet, reviewSheet, type SheetOptions, type SheetResult } from "./sheet.ts";
 export { createMcpServer, runMcpServer } from "./mcp.ts";
+export {
+	configDir,
+	configFilePath,
+	deleteSavedSite,
+	findSavedSite,
+	listSavedSites,
+	maskSecret,
+	type PublicSiteAccess,
+	readUserConfig,
+	sessionsDir,
+	type SiteAccess,
+	siteSessionPath,
+	toPublicSite,
+	upsertSavedSite,
+	type UserConfig,
+	writeUserConfig,
+} from "./config.ts";
+export { autoLoginSite, fillLoginForm, type LoginFillResult, manualLoginSite, resolveSiteSession, type SiteLoginResult } from "./sites.ts";
+export { type FishVoiceModel, type FishVoiceSample, searchFishVoices, type SearchFishVoicesOptions, type SearchFishVoicesResult } from "./fish.ts";
+export { type ClipRegistryEntry, emitLiveEvent, type LiveEvent, type LivePhase, type LiveStatus, publishLiveFrame, readClipRegistry, readLiveStatus, readRecentLiveEvents, registerClip, updateLiveStatus } from "./live.ts";
+export { mergeClips, type MergeClipsOptions, type MergeClipsResult, mergeVttFiles } from "./merge.ts";
+export { startStudio, type StudioOptions, type StudioServer } from "./studio.ts";
 export { DemoreelError, detectGpu, type GpuMode, type GpuProbe } from "./env.ts";
 export { loadScenario } from "./load.ts";
 export type * from "./types.ts";

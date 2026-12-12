@@ -1,15 +1,17 @@
 /**
- * Voiceover synthesis (backed by `@phil65/anyvoice`), WebVTT subtitle generation,
- * ffmpeg AAC audio muxing, and automated audio/sync linting for agent review.
+ * Voiceover synthesis (backed by `@phil65/anyvoice` plus native Fish Audio REST TTS),
+ * WebVTT subtitle generation, ffmpeg AAC audio muxing, and automated audio/sync linting for agent review.
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { VoiceClient } from "@phil65/anyvoice";
+import { readUserConfig } from "./config.ts";
 import { DemoreelError, ffmpegBin, run } from "./env.ts";
 import { sourceToOutputMs } from "./idle.ts";
 import type { Caption, CaptionAnimation, SpeedRegion, TrimRegion, VoiceCue, WordTiming } from "./types.ts";
 
-export type VoiceProviderName = "edge" | "openai" | "elevenlabs" | "gemini" | "cartesia" | "deepgram";
+export type VoiceProviderName = "edge" | "openai" | "elevenlabs" | "gemini" | "cartesia" | "deepgram" | "fish";
 
 export const VOICE_PROVIDERS: readonly VoiceProviderName[] = [
 	"edge",
@@ -18,18 +20,19 @@ export const VOICE_PROVIDERS: readonly VoiceProviderName[] = [
 	"gemini",
 	"cartesia",
 	"deepgram",
+	"fish",
 ];
 
 export interface VoiceConfig {
 	/** TTS provider (default `"edge"` — free, no API key required). */
 	provider?: VoiceProviderName;
-	/** Provider voice ID (e.g. `"en-US-AndrewMultilingualNeural"`, `"nova"`, `"Kore"`, `"aura-2-thalia-en"`). */
+	/** Provider voice ID (e.g. `"en-US-AndrewMultilingualNeural"`, `"nova"`, `"Kore"`, `"aura-2-thalia-en"`, or a Fish Audio `reference_id`). */
 	voice?: string;
-	/** Provider model (e.g. `"gpt-4o-mini-tts"`, `"gemini-2.5-flash-preview-tts"`, `"sonic-3"`, `"eleven_flash_v2_5"`). */
+	/** Provider model (e.g. `"gpt-4o-mini-tts"`, `"gemini-2.5-flash-preview-tts"`, `"sonic-3"`, `"eleven_flash_v2_5"`, `"s3-pro"` for Fish Audio). */
 	model?: string;
-	/** API key override (defaults to provider env var: `OPENAI_API_KEY`, `ELEVENLABS_API_KEY`, `GEMINI_API_KEY`, `CARTESIA_API_KEY`, `DEEPGRAM_API_KEY`). */
+	/** API key override (defaults to provider env var: `OPENAI_API_KEY`, `ELEVENLABS_API_KEY`, `GEMINI_API_KEY`, `CARTESIA_API_KEY`, `DEEPGRAM_API_KEY`, `FISH_API_KEY`). */
 	apiKey?: string;
-	/** Custom base URL (e.g. local Kokoro/Speaches server for `openai`). */
+	/** Custom base URL (e.g. local Kokoro/Speaches server for `openai`, or custom Fish Audio endpoint). */
 	baseUrl?: string;
 	/** Optional language/locale hint (BCP-47 for `gemini` e.g. `"en-US"`, ISO-639-1 for `cartesia` e.g. `"en"`). */
 	language?: string;
@@ -41,6 +44,14 @@ export interface VoiceConfig {
 	volume?: number;
 	/** Default natural-language delivery instructions (OpenAI `gpt-4o-mini-tts`). */
 	instructions?: string;
+	/** Fish Audio latency mode (`"normal"` for highest quality, `"balanced"` for faster generation). */
+	latency?: "normal" | "balanced";
+	/** Fish Audio sampling temperature (optional). */
+	temperature?: number;
+	/** Fish Audio nucleus sampling `top_p` (optional). */
+	topP?: number;
+	/** Optional output sample rate in Hz (supported by Fish Audio). */
+	sampleRate?: number;
 	/** Minimum silence gap between chained `scene.say()` cues (ms, default `250`). */
 	gapMs?: number;
 	/** Extra hold after a blocking cue finishes speaking (ms, default `220`). */
@@ -84,9 +95,229 @@ export interface VoiceFinding {
 export const DEFAULT_VOICE_GAP_MS = 250;
 export const DEFAULT_VOICE_PAD_MS = 220;
 
-/** Creates a cached `@phil65/anyvoice` synthesizer from a `VoiceConfig`. */
-export function createVoiceSynthesizer(config: VoiceConfig = {}, defaultCacheDir = path.resolve(".demoreel/voice-cache")): VoiceSynthesizer {
+const TRANSIENT_VOICE_RE = /websocket|connection reset|econnreset|etimedout|timed out|os error 104|broken pipe|429|502|503|504/i;
+
+export interface WavMetadata {
+	sampleRate: number;
+	channels: number;
+	bitsPerSample: number;
+	durationMs: number;
+	/** WAV buffer with RIFF/data chunk sizes normalized when a streaming endpoint emitted `0xFFFFFFFF`. */
+	wav: Buffer;
+}
+
+/**
+ * Parses PCM WAV metadata by walking RIFF chunks (tolerant of `LIST`/`JUNK`/`fact` chunks
+ * and streaming `0xFFFFFFFF` chunk sizes emitted by TTS APIs like Fish Audio).
+ */
+export function parseWavMetadata(input: Buffer): WavMetadata {
+	if (input.length < 12 || input.toString("ascii", 0, 4) !== "RIFF" || input.toString("ascii", 8, 12) !== "WAVE") {
+		throw new DemoreelError("TTS response is not a valid WAV buffer");
+	}
+	const wav = Buffer.from(input);
+	let sampleRate = 44100;
+	let channels = 1;
+	let bitsPerSample = 16;
+	let byteRate = 0;
+	let dataBytes = 0;
+	let dataSizeOffset = -1;
+
+	let pos = 12;
+	while (pos + 8 <= wav.length) {
+		const id = wav.toString("ascii", pos, pos + 4);
+		const rawSize = wav.readUInt32LE(pos + 4);
+		const dataStart = pos + 8;
+
+		if (id === "fmt " && rawSize >= 16 && dataStart + 16 <= wav.length) {
+			channels = wav.readUInt16LE(dataStart + 2);
+			sampleRate = wav.readUInt32LE(dataStart + 4);
+			byteRate = wav.readUInt32LE(dataStart + 8);
+			bitsPerSample = wav.readUInt16LE(dataStart + 14);
+		} else if (id === "data") {
+			dataSizeOffset = pos + 4;
+			const maxAvail = Math.max(0, wav.length - dataStart);
+			dataBytes = rawSize === 0xffffffff || rawSize > maxAvail ? maxAvail : rawSize;
+			if (rawSize === 0xffffffff || rawSize > maxAvail) {
+				wav.writeUInt32LE(dataBytes, dataSizeOffset);
+			}
+			break;
+		}
+
+		if (rawSize === 0xffffffff) break;
+		pos = dataStart + rawSize + (rawSize & 1);
+	}
+
+	if (wav.readUInt32LE(4) === 0xffffffff || wav.readUInt32LE(4) > wav.length - 8) {
+		wav.writeUInt32LE(Math.max(0, wav.length - 8), 4);
+	}
+
+	if (byteRate <= 0 && sampleRate > 0 && channels > 0 && bitsPerSample > 0) {
+		byteRate = sampleRate * channels * (bitsPerSample / 8);
+	}
+	const durationMs = byteRate > 0 && dataBytes > 0 ? Math.round((dataBytes / byteRate) * 1000) : 0;
+	return { sampleRate, channels, bitsPerSample, durationMs, wav };
+}
+
+/**
+ * Estimates per-word timings proportionally by character length and punctuation pauses
+ * for TTS providers (such as Fish Audio) that return audio without native word timestamps.
+ */
+export function estimateWordTimings(text: string, durationMs: number): WordTiming[] {
+	const cleaned = text.replace(/<\|speaker:\d+\|>/g, " ").trim();
+	const words = cleaned.split(/\s+/).filter(Boolean);
+	if (words.length === 0 || durationMs <= 0) return [];
+
+	const weights = words.map((w) => {
+		const core = w.replace(/[^\p{L}\p{N}]/gu, "");
+		let weight = Math.max(2, core.length);
+		if (/[.!?…]$/.test(w)) weight += 3.5;
+		else if (/[,;:—–]$/.test(w)) weight += 2;
+		return weight;
+	});
+	const totalWeight = weights.reduce((sum, w) => sum + w, 0);
+	const out: WordTiming[] = [];
+	let cursor = 0;
+	for (let i = 0; i < words.length; i++) {
+		const share = (weights[i] / totalWeight) * durationMs;
+		const start = Math.round(cursor);
+		const end = i === words.length - 1 ? Math.round(durationMs) : Math.round(cursor + share);
+		out.push({
+			text: words[i],
+			offsetMs: start,
+			durationMs: Math.max(1, end - start),
+			estimated: true,
+		});
+		cursor += share;
+	}
+	return out;
+}
+
+function resolveFishTtsUrl(baseUrl?: string): string {
+	const raw = (baseUrl?.trim() || "https://api.fish.audio").replace(/\/+$/, "");
+	if (/\/v1\/tts$/i.test(raw)) return raw;
+	if (/\/v1$/i.test(raw)) return `${raw}/tts`;
+	return `${raw}/v1/tts`;
+}
+
+export interface FishSynthesizerOptions {
+	defaultCacheDir?: string;
+	fetchImpl?: typeof fetch;
+}
+
+/**
+ * Native Fish Audio REST TTS synthesizer (`POST https://api.fish.audio/v1/tts`) with
+ * SHA-256 disk caching, transient retry, WAV metadata parsing, and estimated word timings.
+ */
+export function createFishVoiceSynthesizer(
+	config: VoiceConfig = {},
+	opts: FishSynthesizerOptions = {},
+): VoiceSynthesizer {
+	const userCfg = readUserConfig();
+	const apiKey = config.apiKey ?? process.env.FISH_API_KEY ?? process.env.FISH_AUDIO_API_KEY ?? userCfg.fishApiKey;
+	if (!apiKey) {
+		throw new DemoreelError(
+			'failed to initialise voice provider "fish": missing API key',
+			"set FISH_API_KEY (or save it in `demoreel studio` -> ~/.config/demoreel/config.json) or switch to provider: 'edge' (free)",
+		);
+	}
+	const endpoint = resolveFishTtsUrl(config.baseUrl ?? process.env.FISH_BASE_URL ?? userCfg.fishBaseUrl);
+	const defaultModel = config.model ?? process.env.FISH_MODEL ?? userCfg.fishModel ?? "s3-pro";
+	const defaultVoice = config.voice ?? process.env.FISH_VOICE_ID ?? process.env.FISH_REFERENCE_ID ?? userCfg.fishVoiceId;
+	const defaultSpeed = config.speed ?? userCfg.fishSpeed;
+	const defaultLatency = config.latency ?? userCfg.fishLatency ?? "normal";
+	const cacheDir = path.resolve(config.cacheDir ?? opts.defaultCacheDir ?? ".demoreel/voice-cache");
+	const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+
+	return {
+		async synthesize(text: string, callOpts: SayDeliveryOptions = {}): Promise<SynthesizedCue> {
+			const voice = callOpts.voice ?? defaultVoice;
+			const speed = callOpts.speed ?? defaultSpeed;
+			const volume = callOpts.volume ?? config.volume;
+			const latency = defaultLatency;
+
+			const prosody: Record<string, number> = {};
+			if (speed !== undefined && Number.isFinite(speed) && speed > 0) prosody.speed = speed;
+			if (volume !== undefined && Number.isFinite(volume) && volume > 0 && Math.abs(volume - 1) > 1e-4) {
+				prosody.volume = Math.round(Math.max(-20, Math.min(20, 20 * Math.log10(volume))) * 100) / 100;
+			}
+
+			const payload: Record<string, unknown> = {
+				text,
+				format: "wav",
+				latency,
+			};
+			if (voice) payload.reference_id = voice;
+			if (Object.keys(prosody).length > 0) payload.prosody = prosody;
+			if (config.sampleRate !== undefined && Number.isFinite(config.sampleRate)) payload.sample_rate = config.sampleRate;
+			if (config.temperature !== undefined && Number.isFinite(config.temperature)) payload.temperature = config.temperature;
+			if (config.topP !== undefined && Number.isFinite(config.topP)) payload.top_p = config.topP;
+
+			const cacheKey = crypto
+				.createHash("sha256")
+				.update(JSON.stringify({ provider: "fish", endpoint, model: defaultModel, payload }))
+				.digest("hex")
+				.slice(0, 32);
+			const cachedWavPath = path.join(cacheDir, `fish-${cacheKey}.wav`);
+
+			let rawWav: Buffer | undefined;
+			if (fs.existsSync(cachedWavPath)) {
+				rawWav = fs.readFileSync(cachedWavPath);
+			} else {
+				const delays = [400, 1000];
+				let lastErr: unknown;
+				for (let attempt = 0; attempt <= delays.length; attempt++) {
+					try {
+						const res = await fetchFn(endpoint, {
+							method: "POST",
+							headers: {
+								Authorization: `Bearer ${apiKey}`,
+								"Content-Type": "application/json",
+								model: defaultModel,
+							},
+							body: JSON.stringify(payload),
+						});
+						if (!res.ok) {
+							const body = await res.text().catch(() => "");
+							throw new DemoreelError(`Fish Audio TTS API error (${res.status}): ${body.slice(0, 300)}`);
+						}
+						rawWav = Buffer.from(await res.arrayBuffer());
+						break;
+					} catch (e) {
+						lastErr = e;
+						const msg = e instanceof Error ? e.message : String(e);
+						if (attempt === delays.length || !TRANSIENT_VOICE_RE.test(msg)) throw e;
+						await new Promise((r) => setTimeout(r, delays[attempt]));
+					}
+				}
+				if (!rawWav) throw lastErr;
+				const parsedBeforeCache = parseWavMetadata(rawWav);
+				fs.mkdirSync(cacheDir, { recursive: true });
+				fs.writeFileSync(cachedWavPath, parsedBeforeCache.wav);
+				rawWav = parsedBeforeCache.wav;
+			}
+
+			const parsed = parseWavMetadata(rawWav);
+			return {
+				wav: parsed.wav,
+				durationMs: parsed.durationMs,
+				sampleRate: parsed.sampleRate,
+				channels: parsed.channels,
+				timings: estimateWordTimings(text, parsed.durationMs),
+			};
+		},
+	};
+}
+
+/** Creates a cached voice synthesizer (`@phil65/anyvoice` or native Fish Audio) from a `VoiceConfig`. */
+export function createVoiceSynthesizer(
+	config: VoiceConfig = {},
+	defaultCacheDir = path.resolve(".demoreel/voice-cache"),
+	opts: { fetchImpl?: typeof fetch } = {},
+): VoiceSynthesizer {
 	const provider: VoiceProviderName = config.provider ?? "edge";
+	if (provider === "fish") {
+		return createFishVoiceSynthesizer(config, { defaultCacheDir, fetchImpl: opts.fetchImpl });
+	}
 	let client: VoiceClient;
 	try {
 		if (provider === "edge") {
@@ -138,6 +369,7 @@ export function createVoiceSynthesizer(config: VoiceConfig = {}, defaultCacheDir
 			gemini: "GEMINI_API_KEY",
 			cartesia: "CARTESIA_API_KEY",
 			deepgram: "DEEPGRAM_API_KEY",
+			fish: "FISH_API_KEY",
 		};
 		const envVar = envHint[provider];
 		throw new DemoreelError(
@@ -148,28 +380,27 @@ export function createVoiceSynthesizer(config: VoiceConfig = {}, defaultCacheDir
 
 	const cacheDir = path.resolve(config.cacheDir ?? defaultCacheDir);
 	const cached = client.withCache(cacheDir);
-	const TRANSIENT_RE = /websocket|connection reset|econnreset|etimedout|timed out|os error 104|broken pipe|429|502|503|504/i;
 
 	return {
-		async synthesize(text: string, opts: SayDeliveryOptions = {}): Promise<SynthesizedCue> {
-			const callOpts = {
-				voice: opts.voice ?? config.voice,
-				speed: opts.speed ?? config.speed,
-				pitch: opts.pitch ?? config.pitch,
-				volume: opts.volume ?? config.volume,
-				instructions: opts.instructions ?? config.instructions,
+		async synthesize(text: string, callOpts: SayDeliveryOptions = {}): Promise<SynthesizedCue> {
+			const mergedOpts = {
+				voice: callOpts.voice ?? config.voice,
+				speed: callOpts.speed ?? config.speed,
+				pitch: callOpts.pitch ?? config.pitch,
+				volume: callOpts.volume ?? config.volume,
+				instructions: callOpts.instructions ?? config.instructions,
 			};
 			const delays = [400, 1000];
 			let lastErr: unknown;
 			let res: Awaited<ReturnType<typeof cached.synthesize>> | undefined;
 			for (let attempt = 0; attempt <= delays.length; attempt++) {
 				try {
-					res = await cached.synthesize(text, callOpts);
+					res = await cached.synthesize(text, mergedOpts);
 					break;
 				} catch (e) {
 					lastErr = e;
 					const msg = e instanceof Error ? e.message : String(e);
-					if (attempt === delays.length || !TRANSIENT_RE.test(msg)) throw e;
+					if (attempt === delays.length || !TRANSIENT_VOICE_RE.test(msg)) throw e;
 					await new Promise((r) => setTimeout(r, delays[attempt]));
 				}
 			}
@@ -190,26 +421,59 @@ export function createVoiceSynthesizer(config: VoiceConfig = {}, defaultCacheDir
 	};
 }
 
-/** Matches a word in `timings` (case-insensitive, stripping outer punctuation) starting at `fromIndex`. */
+/**
+ * Matches a word in `timings` (Unicode/Spanish-safe, case- and diacritic-tolerant,
+ * stripping only outer non-letter/non-number punctuation) starting at `fromIndex`.
+ */
 export function findWordTiming(
 	timings: WordTiming[],
 	query: string | RegExp,
 	fromIndex = 0,
 ): { timing: WordTiming; index: number } | null {
-	const norm = (s: string) => s.toLowerCase().replace(/^[^a-z0-9]+|[^a-z0-9]+$/gi, "");
-	const needle = typeof query === "string" ? norm(query) : null;
-	const searchFrom = (start: number) => {
+	const normUnicode = (s: string) =>
+		s
+			.normalize("NFC")
+			.toLowerCase()
+			.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "");
+	const foldAccents = (s: string) => s.normalize("NFD").replace(/\p{Diacritic}/gu, "");
+
+	if (query instanceof RegExp) {
+		const searchRegex = (start: number) => {
+			for (let i = start; i < timings.length; i++) {
+				if (query.test(timings[i].text)) return { timing: timings[i], index: i };
+			}
+			return null;
+		};
+		return searchRegex(fromIndex) ?? (fromIndex > 0 ? searchRegex(0) : null);
+	}
+
+	const needle = normUnicode(query);
+	if (!needle) return null;
+	const needleFolded = foldAccents(needle);
+
+	const searchExact = (start: number) => {
 		for (let i = start; i < timings.length; i++) {
-			const t = timings[i];
-			const matched =
-				typeof query === "string"
-					? norm(t.text) === (needle as string) || t.text.toLowerCase().includes(needle as string)
-					: query.test(t.text);
-			if (matched) return { timing: t, index: i };
+			const token = normUnicode(timings[i].text);
+			if (token === needle || foldAccents(token) === needleFolded) {
+				return { timing: timings[i], index: i };
+			}
 		}
 		return null;
 	};
-	return searchFrom(fromIndex) ?? (fromIndex > 0 ? searchFrom(0) : null);
+	const searchPartial = (start: number) => {
+		for (let i = start; i < timings.length; i++) {
+			const token = normUnicode(timings[i].text);
+			if (token.includes(needle) || foldAccents(token).includes(needleFolded)) {
+				return { timing: timings[i], index: i };
+			}
+		}
+		return null;
+	};
+	return (
+		searchExact(fromIndex) ??
+		searchPartial(fromIndex) ??
+		(fromIndex > 0 ? (searchExact(0) ?? searchPartial(0)) : null)
+	);
 }
 
 function formatVttTimestamp(ms: number): string {

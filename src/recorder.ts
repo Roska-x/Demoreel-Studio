@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { CDPSession, Page } from "playwright";
 import { ffmpegBin } from "./env.ts";
+import { publishLiveFrame } from "./live.ts";
 
 interface FrameInfo {
 	file: string;
@@ -67,7 +68,9 @@ export class ScreencastRecorder {
 			const file = path.join(this.dir, `f${String(index).padStart(6, "0")}.jpg`);
 			const ts = (ev.metadata.timestamp ?? Date.now() / 1000) * 1000;
 			this.frames.push({ file, ts });
-			this.pending.push(fs.promises.writeFile(file, Buffer.from(ev.data, "base64")));
+			const buf = Buffer.from(ev.data, "base64");
+			this.pending.push(fs.promises.writeFile(file, buf));
+			publishLiveFrame(buf);
 			if (index === 0) {
 				this.frameSize = {
 					width: Math.round(ev.metadata.deviceWidth * (ev.metadata.pageScaleFactor ?? 1)),
@@ -79,7 +82,7 @@ export class ScreencastRecorder {
 		});
 		await session.send("Page.startScreencast", {
 			format: "jpeg",
-			quality: this.opts.quality ?? 92,
+			quality: this.opts.quality ?? 96,
 			maxWidth: this.opts.maxWidth,
 			maxHeight: this.opts.maxHeight,
 			everyNthFrame: 1,
@@ -125,7 +128,7 @@ export class ScreencastRecorder {
 				"-y", "-loglevel", "error",
 				"-f", "image2pipe", "-framerate", String(fps), "-c:v", "mjpeg", "-i", "-",
 				"-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
-				"-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-g", String(fps),
+				"-c:v", "libx264", "-preset", "veryfast", "-crf", "14", "-g", String(fps),
 				"-movflags", "+faststart", outPath,
 			],
 			{ stdio: ["pipe", "ignore", "pipe"] },

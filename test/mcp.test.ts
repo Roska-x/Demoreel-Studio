@@ -30,6 +30,10 @@ describe("demoreel MCP server", () => {
 			"export_gif",
 			"inspect_frame",
 			"inspect_page",
+			"list_fish_voices",
+			"list_saved_sites",
+			"login_saved_site",
+			"merge_clips",
 			"rezoom",
 			"run_scenario",
 		]);
@@ -37,6 +41,12 @@ describe("demoreel MCP server", () => {
 			expect(tool.description).toBeTruthy();
 			expect(tool.inputSchema.type).toBe("object");
 		}
+		const runTool = tools.find((t) => t.name === "run_scenario");
+		const dryTool = tools.find((t) => t.name === "dry_run_scenario");
+		const runProviders = (runTool?.inputSchema.properties as Record<string, { enum?: string[] }>)?.voiceProvider?.enum;
+		const dryProviders = (dryTool?.inputSchema.properties as Record<string, { enum?: string[] }>)?.voiceProvider?.enum;
+		expect(runProviders).toContain("fish");
+		expect(dryProviders).toContain("fish");
 	});
 
 	it("returns a helpful error if inspect_page is given a PNG path", async () => {

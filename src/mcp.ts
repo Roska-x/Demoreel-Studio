@@ -12,13 +12,17 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { z } from "zod";
 import { parseSize } from "./args.ts";
 import { readTimeline, rezoom } from "./compose.ts";
+import { listSavedSites, toPublicSite } from "./config.ts";
 import { checkFfmpeg, detectGpu, launchChromium } from "./env.ts";
+import { searchFishVoices } from "./fish.ts";
 import { exportGif } from "./gif.ts";
 import { loadScenario } from "./load.ts";
+import { mergeClips } from "./merge.ts";
 import { type MusicConfig, normalizeMusicConfig } from "./music.ts";
 import { dryRunScenario, type RecordOptions, recordScenario, resolveStorageState } from "./record.ts";
 import { renderProject, validateProject } from "./render.ts";
 import { extractFrame, findFramesheet, reviewSheet } from "./sheet.ts";
+import { autoLoginSite, resolveSiteSession } from "./sites.ts";
 import type { Depth } from "./types.ts";
 import { formatDryRunVoiceSummary, formatVoiceSummary, lintVoiceCues, type VoiceConfig } from "./voice.ts";
 import type { ZoomOptions } from "./zoom.ts";
@@ -137,10 +141,11 @@ export function createMcpServer() {
 				screenshot: z.boolean().optional().default(true).describe("Return an inline PNG screenshot (default true)."),
 				viewport: z.string().optional().describe("Optional WxH viewport override, e.g. '1280x800'."),
 				state: z.string().optional().describe("Optional Playwright storageState JSON file path."),
+				site: z.string().optional().describe("Optional saved site ID/name from `list_saved_sites` (auto-loads its saved login session)."),
 			}),
 			annotations: { readOnlyHint: true, openWorldHint: true },
 		},
-		async ({ target, screenshot, viewport, state }) => {
+		async ({ target, screenshot, viewport, state, site }) => {
 			if (/\.(png|jpe?g|webp|gif|mp4|webm)$/i.test(target)) {
 				return {
 					isError: true,
@@ -152,6 +157,7 @@ export function createMcpServer() {
 					],
 				};
 			}
+			const effectiveState = state ?? (site ? resolveSiteSession(site).storageState : undefined);
 			const isUrl = /^https?:\/\//i.test(target);
 			let aria = "";
 			let summary = "";
@@ -159,7 +165,7 @@ export function createMcpServer() {
 			try {
 				if (isUrl) {
 					const vp = viewport ? parseSize(viewport) : { width: 1280, height: 800 };
-					const storageState = resolveStorageState(state);
+					const storageState = resolveStorageState(effectiveState);
 					const browser = await launchChromium();
 					try {
 						const ctx = await browser.newContext({ viewport: vp, ...(storageState ? { storageState } : {}) });
@@ -176,10 +182,11 @@ export function createMcpServer() {
 					const scenario = await loadScenario(file);
 					const overrides: NonNullable<RecordOptions["overrides"]> = {};
 					if (viewport) overrides.viewport = parseSize(viewport);
+					if (site) overrides.site = site;
 					const res = await dryRunScenario(scenario, {
 						scenarioFile: file,
 						overrides,
-						storageState: state,
+						storageState: effectiveState,
 						atEnd: async (page) => {
 							aria = await page.locator("body").ariaSnapshot();
 							if (tmpPng) await page.screenshot({ path: tmpPng });
@@ -211,21 +218,25 @@ export function createMcpServer() {
 				scenarioPath: z.string().describe("Path to the scenario file (*.scenario.ts/.mts/.mjs)."),
 				viewport: z.string().optional().describe("Optional WxH viewport override."),
 				state: z.string().optional().describe("Optional Playwright storageState JSON file path."),
-				voiceProvider: z.enum(["edge", "openai", "elevenlabs", "gemini", "cartesia", "deepgram"]).optional().describe("Override voiceover TTS provider."),
-				voice: z.string().optional().describe("Override voiceover voice ID."),
+				site: z.string().optional().describe("Optional saved site ID/name from `list_saved_sites`."),
+				voiceProvider: z.enum(["edge", "openai", "elevenlabs", "gemini", "cartesia", "deepgram", "fish"]).optional().describe("Override voiceover TTS provider (use 'fish' for Fish Audio with FISH_API_KEY)."),
+				voice: z.string().optional().describe("Override voiceover voice ID (or Fish Audio reference_id)."),
+				voiceModel: z.string().optional().describe("Override voiceover model (e.g. 's3-pro' for Fish Audio)."),
 				noVoice: z.boolean().optional().describe("Skip TTS synthesis during dry-run."),
 			}),
 			annotations: { readOnlyHint: true, openWorldHint: true },
 		},
-		async ({ scenarioPath, viewport, state, voiceProvider, voice, noVoice }) => {
+		async ({ scenarioPath, viewport, state, site, voiceProvider, voice, voiceModel, noVoice }) => {
 			const file = path.resolve(scenarioPath);
 			const scenario = await loadScenario(file);
 			const overrides: NonNullable<RecordOptions["overrides"]> = {};
 			if (viewport) overrides.viewport = parseSize(viewport);
-			if (voiceProvider || voice || noVoice) {
+			if (site) overrides.site = site;
+			if (voiceProvider || voice || voiceModel || noVoice) {
 				const vc: VoiceConfig = { ...scenario.voice };
 				if (voiceProvider) vc.provider = voiceProvider;
 				if (voice) vc.voice = voice;
+				if (voiceModel) vc.model = voiceModel;
 				if (noVoice) vc.enabled = false;
 				overrides.voice = vc;
 			}
@@ -278,9 +289,11 @@ export function createMcpServer() {
 				gif: z.boolean().optional().default(false).describe("Also export a palette-optimised GIF next to the MP4."),
 				frames: z.number().int().min(4).max(32).optional().default(12).describe("Number of contact-sheet tiles (default 12)."),
 				state: z.string().optional().describe("Optional Playwright storageState JSON file path."),
+				site: z.string().optional().describe("Optional saved site ID/name from `list_saved_sites`."),
 				render: z.boolean().optional().default(true).describe("Render MP4 after recording (default true)."),
-				voiceProvider: z.enum(["edge", "openai", "elevenlabs", "gemini", "cartesia", "deepgram"]).optional().describe("Override voiceover TTS provider."),
-				voice: z.string().optional().describe("Override voiceover voice ID."),
+				voiceProvider: z.enum(["edge", "openai", "elevenlabs", "gemini", "cartesia", "deepgram", "fish"]).optional().describe("Override voiceover TTS provider (use 'fish' for Fish Audio with FISH_API_KEY)."),
+				voice: z.string().optional().describe("Override voiceover voice ID (or Fish Audio reference_id)."),
+				voiceModel: z.string().optional().describe("Override voiceover model (e.g. 's3-pro' for Fish Audio)."),
 				noVoice: z.boolean().optional().describe("Disable voiceover synthesis for this run."),
 				music: z.string().optional().describe("Background music file path or HTTP(S) URL."),
 				musicProvider: z.enum(["elevenlabs", "gemini"]).optional().describe("AI background music provider (ElevenLabs Music or Google Lyria)."),
@@ -295,12 +308,14 @@ export function createMcpServer() {
 			const scenario = await loadScenario(file);
 			const overrides: NonNullable<RecordOptions["overrides"]> = {};
 			if (args.viewport) overrides.viewport = parseSize(args.viewport);
+			if (args.site) overrides.site = args.site;
 			if (args.speed !== undefined) overrides.pacing = { ...scenario.pacing, speed: args.speed };
 			if (args.trimIdle !== undefined) overrides.trimIdle = args.trimIdle && (scenario.trimIdle || true);
-			if (args.voiceProvider || args.voice || args.noVoice) {
+			if (args.voiceProvider || args.voice || args.voiceModel || args.noVoice) {
 				const vc: VoiceConfig = { ...scenario.voice };
 				if (args.voiceProvider) vc.provider = args.voiceProvider;
 				if (args.voice) vc.voice = args.voice;
+				if (args.voiceModel) vc.model = args.voiceModel;
 				if (args.noVoice) vc.enabled = false;
 				overrides.voice = vc;
 			}
@@ -548,6 +563,84 @@ export function createMcpServer() {
 		async ({ target, outPath, width, fps }) => {
 			const { videoPath } = resolveVideoTarget(target);
 			const res = await exportGif(videoPath, outPath, { width, fps });
+			return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+		},
+	);
+
+	server.registerTool(
+		"list_fish_voices",
+		{
+			title: "Search and list Fish Audio voices",
+			description:
+				"Searches Fish Audio's voice library (or your own cloned voices with self=true) using FISH_API_KEY / ~/.config/demoreel/config.json and returns voice reference IDs, titles, languages, tags, and sample URLs.",
+			inputSchema: z.object({
+				query: z.string().optional().describe("Search term (e.g. 'argentino', 'rioplatense', 'locutor', 'español')."),
+				language: z.string().optional().describe("Optional ISO language filter (e.g. 'es', 'en')."),
+				tag: z.string().optional().describe("Optional tag filter (e.g. 'male', 'female')."),
+				self: z.boolean().optional().default(false).describe("If true, return only your own Fish Audio voices."),
+				pageSize: z.number().int().min(1).max(50).optional().default(15).describe("Results per page (default 15)."),
+			}),
+			annotations: { readOnlyHint: true, openWorldHint: true },
+		},
+		async ({ query, language, tag, self, pageSize }) => {
+			const res = await searchFishVoices({ query, language, tag, self, pageSize });
+			return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
+		},
+	);
+
+	server.registerTool(
+		"merge_clips",
+		{
+			title: "Unify multiple clips into one MP4",
+			description:
+				"Concatenates multiple recorded demoreel clip directories (or MP4 paths) in order into a single continuous MP4 + merged WebVTT subtitles + contact sheet. Ideal for assembling multi-module walkthroughs.",
+			inputSchema: z.object({
+				clips: z.array(z.string()).min(2).describe("Ordered list of clip output directories or rendered MP4 paths."),
+				name: z.string().optional().default("unified-demo").describe("Output clip name (default 'unified-demo')."),
+				outPath: z.string().optional().describe("Optional output MP4 or directory path."),
+				sheet: z.boolean().optional().default(true).describe("Build a contact sheet PNG for the unified MP4."),
+			}),
+			annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+		},
+		async ({ clips, name, outPath, sheet }) => {
+			const res = await mergeClips({ clips, name, outPath, sheet, log: logStderr });
+			const content: ToolContent[] = [{ type: "text", text: JSON.stringify(res, null, 2) }];
+			if (res.sheetPath) {
+				const img = pngBlock(res.sheetPath);
+				if (img) content.push(img);
+			}
+			return { content };
+		},
+	);
+
+	server.registerTool(
+		"list_saved_sites",
+		{
+			title: "List saved sites and login sessions",
+			description:
+				"Lists sites saved in Demoreel Studio (`~/.config/demoreel/config.json`) with URL, login URL, email, whether a password and session exist, and notes. Passwords are NEVER returned; use `site` param on inspect/run tools or `await scene.loginWithSite(id)` inside a scenario.",
+			inputSchema: z.object({}),
+			annotations: { readOnlyHint: true, openWorldHint: false },
+		},
+		async () => {
+			const sites = listSavedSites().map(toPublicSite);
+			return { content: [{ type: "text", text: JSON.stringify({ sites }, null, 2) }] };
+		},
+	);
+
+	server.registerTool(
+		"login_saved_site",
+		{
+			title: "Auto-login to a saved site and cache its session",
+			description:
+				"Runs headless Playwright login against a saved site using its stored credentials (never exposed in chat) and saves its Playwright storageState session cookies for inspect_page / run_scenario.",
+			inputSchema: z.object({
+				site: z.string().describe("Saved site ID or name from `list_saved_sites`."),
+			}),
+			annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+		},
+		async ({ site }) => {
+			const res = await autoLoginSite(site);
 			return { content: [{ type: "text", text: JSON.stringify(res, null, 2) }] };
 		},
 	);

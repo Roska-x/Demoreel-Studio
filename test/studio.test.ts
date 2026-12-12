@@ -1,0 +1,185 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { configFilePath, deleteSavedSite, findSavedSite, listSavedSites, maskSecret, readUserConfig, toPublicSite, upsertSavedSite, writeUserConfig } from "../src/config.ts";
+import { ffmpegBin, run } from "../src/env.ts";
+import { searchFishVoices } from "../src/fish.ts";
+import { mergeClips, mergeVttFiles } from "../src/merge.ts";
+import { startStudio } from "../src/studio.ts";
+
+const prevXdg = process.env.XDG_CONFIG_HOME;
+
+afterEach(() => {
+	if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+	else process.env.XDG_CONFIG_HOME = prevXdg;
+});
+
+describe("user config & Fish voice search", () => {
+	it("persists user config with mode 0600 and masks secrets cleanly", () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demoreel-cfg-"));
+		process.env.XDG_CONFIG_HOME = tmp;
+		try {
+			const saved = writeUserConfig({
+				fishApiKey: "sk-fish-1234567890abcdef",
+				fishVoiceId: "voice-ar-01",
+				fishVoiceName: "Locutor AR",
+				fishModel: "s3-pro",
+			});
+			expect(saved.fishVoiceId).toBe("voice-ar-01");
+			expect(readUserConfig().fishApiKey).toBe("sk-fish-1234567890abcdef");
+			expect(maskSecret(saved.fishApiKey)).toBe("sk-fish-••••cdef");
+			const mode = fs.statSync(configFilePath()).mode & 0o777;
+			expect(mode).toBe(0o600);
+
+			// Saved sites vault: never exposes raw password via toPublicSite()
+			const savedSite = upsertSavedSite({
+				name: "Franco Donati",
+				url: "https://app.francodonati.com",
+				loginUrl: "https://app.francodonati.com/login",
+				email: "demo@francodonati.com",
+				password: "super-secret-password",
+				notes: "Saltar tour con Esc",
+			});
+			expect(savedSite.id).toBe("franco-donati");
+			expect(findSavedSite("Franco Donati")?.password).toBe("super-secret-password");
+			const pub = toPublicSite(savedSite);
+			expect(pub.hasPassword).toBe(true);
+			expect("password" in pub).toBe(false);
+			expect(listSavedSites()).toHaveLength(1);
+			expect(deleteSavedSite(savedSite.id)).toBe(true);
+			expect(listSavedSites()).toHaveLength(0);
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("searchFishVoices calls GET /model with language, title, and self filters", async () => {
+		let seenUrl = "";
+		let seenAuth = "";
+		const mockFetch: typeof fetch = async (input, init) => {
+			seenUrl = String(input);
+			seenAuth = (init?.headers as Record<string, string>).Authorization;
+			return new Response(
+				JSON.stringify({
+					total: 1,
+					items: [
+						{
+							_id: "ref-ar-99",
+							title: "Locutor Rioplatense",
+							description: "Voz argentina profesional",
+							languages: ["es"],
+							tags: ["argentina", "male"],
+							author: { nickname: "estudio" },
+							samples: [{ audio: "https://cdn.fish.audio/sample.mp3" }],
+							task_count: 420,
+						},
+					],
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		};
+		const res = await searchFishVoices({
+			query: "argentino",
+			language: "es",
+			self: true,
+			apiKey: "sk-test-key",
+			fetchImpl: mockFetch,
+		});
+		expect(seenAuth).toBe("Bearer sk-test-key");
+		expect(seenUrl).toContain("https://api.fish.audio/model?");
+		expect(seenUrl).toContain("title=argentino");
+		expect(seenUrl).toContain("language=es");
+		expect(seenUrl).toContain("self=true");
+		expect(res.total).toBe(1);
+		expect(res.items[0].id).toBe("ref-ar-99");
+		expect(res.items[0].samples[0].audio).toBe("https://cdn.fish.audio/sample.mp3");
+	});
+});
+
+describe("mergeClips & WebVTT stitching", () => {
+	it("mergeVttFiles offsets timestamps cumulatively across clips", () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demoreel-vtt-"));
+		try {
+			const v1 = path.join(tmp, "a.vtt");
+			const v2 = path.join(tmp, "b.vtt");
+			fs.writeFileSync(v1, "WEBVTT\n\n00:00:00.500 --> 00:00:02.000\nHola Franco Donati.\n");
+			fs.writeFileSync(v2, "WEBVTT\n\n00:00:00.250 --> 00:00:01.750\nAbrimos la caja.\n");
+			const merged = mergeVttFiles([
+				{ vttPath: v1, durationSec: 3.0 },
+				{ vttPath: v2, durationSec: 2.5 },
+			]);
+			expect(merged).toContain("00:00:00.500 --> 00:00:02.000\nHola Franco Donati.");
+			expect(merged).toContain("00:00:03.250 --> 00:00:04.750\nAbrimos la caja.");
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("mergeClips concatenates two real MP4s + VTTs into one output video", async () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demoreel-merge-"));
+		process.env.XDG_CONFIG_HOME = path.join(tmp, "xdg");
+		try {
+			const c1 = path.join(tmp, "clip1.mp4");
+			const c2 = path.join(tmp, "clip2.mp4");
+			await run(ffmpegBin(), ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=black:s=320x180:d=0.6", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=0.6", "-c:v", "libx264", "-c:a", "aac", "-shortest", c1]);
+			await run(ffmpegBin(), ["-y", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=green:s=320x180:d=0.6", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=0.6", "-c:v", "libx264", "-c:a", "aac", "-shortest", c2]);
+			fs.writeFileSync(c1.replace(".mp4", ".vtt"), "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nClip uno\n");
+			fs.writeFileSync(c2.replace(".mp4", ".vtt"), "WEBVTT\n\n00:00:00.000 --> 00:00:00.500\nClip dos\n");
+
+			const out = await mergeClips({
+				clips: [c1, c2],
+				name: "combined-test",
+				outPath: path.join(tmp, "out"),
+				sheet: false,
+			});
+			expect(fs.existsSync(out.outputPath)).toBe(true);
+			expect(out.clipCount).toBe(2);
+			expect(out.durationMs).toBeGreaterThanOrEqual(1000);
+			expect(out.vttPath && fs.existsSync(out.vttPath)).toBe(true);
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("demoreel studio server", () => {
+	it("serves the Studio HTML and /api/state on 127.0.0.1", async () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demoreel-studio-"));
+		process.env.XDG_CONFIG_HOME = tmp;
+		const studio = await startStudio({ port: 0, scanDir: tmp });
+		try {
+			const htmlRes = await fetch(studio.url);
+			expect(htmlRes.status).toBe(200);
+			const html = await htmlRes.text();
+			expect(html).toContain("Demoreel Studio");
+			expect(html).toContain("#b6ff00");
+
+			const stateRes = await fetch(`${studio.url}/api/state`);
+			expect(stateRes.status).toBe(200);
+			const state = (await stateRes.json()) as { status: { phase: string }; clips: unknown[]; sites: unknown[] };
+			expect(state.status.phase).toBe("idle");
+			expect(Array.isArray(state.clips)).toBe(true);
+			expect(Array.isArray(state.sites)).toBe(true);
+
+			const createRes = await fetch(`${studio.url}/api/sites`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					name: "RedactorApp",
+					url: "http://localhost:8080/dashboard/",
+					email: "admin@redactor.local",
+					password: "secret",
+				}),
+			});
+			expect(createRes.status).toBe(200);
+			const created = (await createRes.json()) as { site: { id: string; hasPassword: boolean; password?: string } };
+			expect(created.site.id).toBe("redactorapp");
+			expect(created.site.hasPassword).toBe(true);
+			expect(created.site.password).toBeUndefined();
+		} finally {
+			await studio.close();
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+});

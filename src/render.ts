@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { DemoreelError, type GpuMode, launchChromium, renderArgs } from "./env.ts";
+import { emitLiveEvent, registerClip, updateLiveStatus } from "./live.ts";
 import { type MusicConfig, type MusicInput, muxAudioTracks, normalizeMusicConfig, resolveMusicTrack } from "./music.ts";
 import { openscreenProjectApi, rendererDir } from "./openscreen.ts";
 import { type Handler, sendFile, serveStatic } from "./server.ts";
@@ -89,7 +90,22 @@ export async function renderProject(opts: RenderOptions): Promise<RenderResult> 
 	const cursorFile = `${videoPath}.cursor.json`;
 	const cursorData = fs.existsSync(cursorFile) ? JSON.parse(fs.readFileSync(cursorFile, "utf8")) : null;
 	const outputPath = path.resolve(opts.outputPath ?? projectPath.replace(/\.openscreen$/, "") + ".mp4");
-	fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+	const scenarioName = path.basename(projectPath, ".openscreen");
+	const outDir = path.dirname(outputPath);
+	fs.mkdirSync(outDir, { recursive: true });
+	updateLiveStatus({
+		phase: "rendering",
+		scenario: scenarioName,
+		outDir,
+		progress: 40,
+		message: `Renderizando "${scenarioName}" con zooms y cursor...`,
+	});
+	emitLiveEvent({
+		phase: "rendering",
+		scenario: scenarioName,
+		kind: "render-start",
+		message: `Renderizando ${path.basename(outputPath)} (${opts.quality ?? "good"} @ ${opts.frameRate ?? 30}fps)`,
+	});
 	const mediaUrl = `/__demoreel/media/${encodeURIComponent(path.basename(videoPath))}`;
 
 	const handlers: Handler[] = [
@@ -119,7 +135,15 @@ export async function renderProject(opts: RenderOptions): Promise<RenderResult> 
 		page.on("console", (m) => {
 			const t = m.text();
 			if (t.startsWith("[demoreel] progress ")) {
-				opts.onProgress?.(Number(t.slice(20)));
+				const pct = Number(t.slice(20));
+				opts.onProgress?.(pct);
+				updateLiveStatus({
+					phase: "rendering",
+					scenario: scenarioName,
+					outDir,
+					progress: Math.round(40 + pct * 0.5),
+					message: `Renderizando "${scenarioName}" (${Math.round(pct)}%)`,
+				});
 				return;
 			}
 			if (opts.verbose) log(`  [browser] ${t}`);
@@ -190,6 +214,13 @@ export async function renderProject(opts: RenderOptions): Promise<RenderResult> 
 		);
 
 		if (voiceCues.length > 0 || wantsMusic) {
+			updateLiveStatus({
+				phase: "muxing",
+				scenario: scenarioName,
+				outDir,
+				progress: 92,
+				message: `Mezclando voz (${voiceCues.length} cues) y subtítulos...`,
+			});
 			try {
 				const outDurMs =
 					tl?.outputDurationMs && tl.outputDurationMs > 0
@@ -228,6 +259,37 @@ export async function renderProject(opts: RenderOptions): Promise<RenderResult> 
 				warnings.push(`audio mux skipped: ${(e as Error).message}`);
 			}
 		}
+
+		const finalDurMs =
+			tl?.outputDurationMs && tl.outputDurationMs > 0
+				? tl.outputDurationMs
+				: Math.round((await probeDuration(outputPath).catch(() => 0)) * 1000);
+		registerClip({
+			name: scenarioName,
+			outDir: projectDir,
+			videoPath: outputPath,
+			vttPath,
+			projectPath,
+			timelinePath: fs.existsSync(timelinePath) ? timelinePath : undefined,
+			durationMs: finalDurMs,
+			zoomCount: (project as { editor?: { zoomRegions?: unknown[] } })?.editor?.zoomRegions?.length,
+			trimCount: tl?.trimRegions?.length,
+			voiceCount: voiceCues.length,
+		});
+		updateLiveStatus({
+			phase: "done",
+			scenario: scenarioName,
+			outDir: projectDir,
+			progress: 100,
+			message: `Clip "${scenarioName}" renderizado y listo`,
+		});
+		emitLiveEvent({
+			phase: "done",
+			scenario: scenarioName,
+			kind: "render-done",
+			message: `Clip listo: ${path.basename(outputPath)} (${(finalDurMs / 1000).toFixed(1)}s)`,
+			detail: { outputPath, vttPath, durationMs: finalDurMs, bytes },
+		});
 
 		return {
 			outputPath,

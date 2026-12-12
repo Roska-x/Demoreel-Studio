@@ -10,10 +10,12 @@ import { checkFfmpeg, DemoreelError, detectGpu, launchChromium } from "./env.ts"
 import { exportGif } from "./gif.ts";
 import { initProject } from "./init.ts";
 import { loadScenario } from "./load.ts";
+import { mergeClips } from "./merge.ts";
 import { MUSIC_PROVIDERS, type MusicConfig, type MusicProviderName, normalizeMusicConfig } from "./music.ts";
 import { PACKAGE_ROOT } from "./openscreen.ts";
 import { dryRunScenario, type RecordOptions, recordScenario, resolveStorageState } from "./record.ts";
 import { type RenderResult, renderProject, validateProject } from "./render.ts";
+import { renderProjectVaapi } from "./render-vaapi.ts";
 import { extractFrame, findFramesheet, reviewSheet } from "./sheet.ts";
 import type { ActionRecord } from "./types.ts";
 import { formatDryRunVoiceSummary, formatVoiceSummary, VOICE_PROVIDERS, type VoiceConfig, type VoiceProviderName } from "./voice.ts";
@@ -97,7 +99,7 @@ async function cmdRun({ positionals, flags }: ParsedArgs) {
 	if (flags.viewport) overrides.viewport = parseSize(String(flags.viewport));
 	if (flags.speed !== undefined) overrides.pacing = { ...scenario.pacing, speed: Number(flags.speed) };
 	if (flags["trim-idle"] !== undefined) overrides.trimIdle = Boolean(flags["trim-idle"]) && (scenario.trimIdle || true);
-	if (flags["voice-provider"] !== undefined || flags.voice !== undefined || flags["no-voice"]) {
+	if (flags["voice-provider"] !== undefined || flags.voice !== undefined || flags["voice-model"] !== undefined || flags["no-voice"]) {
 		const voice: VoiceConfig = { ...scenario.voice };
 		if (flags["voice-provider"] !== undefined) {
 			const p = String(flags["voice-provider"]);
@@ -108,6 +110,7 @@ async function cmdRun({ positionals, flags }: ParsedArgs) {
 		}
 		if (flags["no-voice"]) voice.enabled = false;
 		if (typeof flags.voice === "string") voice.voice = flags.voice;
+		if (typeof flags["voice-model"] === "string") voice.model = flags["voice-model"];
 		overrides.voice = voice;
 	}
 	const musicOverride = musicFlagOverride(flags, normalizeMusicConfig(scenario.music));
@@ -161,7 +164,8 @@ async function cmdRun({ positionals, flags }: ParsedArgs) {
 			: baseMusic;
 	const effectiveMusic = musicOverride ?? resolvedScenarioMusic;
 	const mp4 = path.join(out, `${scenario.name}.mp4`);
-	const r = await renderProject({
+	const renderFn = flags.vaapi ? renderProjectVaapi : renderProject;
+	const r = await renderFn({
 		projectPath: rec.projectPath,
 		outputPath: mp4,
 		cursor: scenario.cursor,
@@ -193,7 +197,8 @@ async function cmdRun({ positionals, flags }: ParsedArgs) {
 async function cmdRender({ positionals, flags }: ParsedArgs) {
 	const projectPath = path.resolve(positionals[0]);
 	const music = musicFlagOverride(flags);
-	const r = await renderProject({
+	const renderFn = flags.vaapi ? renderProjectVaapi : renderProject;
+	const r = await renderFn({
 		projectPath,
 		outputPath: flags.out ? path.resolve(String(flags.out)) : undefined,
 		...(music ? { music } : {}),
@@ -223,7 +228,8 @@ async function cmdRezoom({ positionals, flags }: ParsedArgs) {
 	);
 	console.log(JSON.stringify({ zoomRegions: t.zoomRegions, trimRegions: t.trimRegions, speedRegions: t.speedRegions }, null, 1));
 	if (flags.render) {
-		const r = await renderProject({
+		const renderFn = flags.vaapi ? renderProjectVaapi : renderProject;
+		const r = await renderFn({
 			projectPath: res.projectPath,
 			cursor: t.options?.cursor,
 			...renderFlags(flags),
@@ -307,6 +313,37 @@ async function cmdFrame({ positionals, flags }: ParsedArgs) {
 async function cmdMcp() {
 	const { runMcpServer } = await import("./mcp.ts");
 	await runMcpServer();
+}
+
+async function cmdStudio({ flags }: ParsedArgs) {
+	const { startStudio } = await import("./studio.ts");
+	const port = typeof flags.port === "number" ? flags.port : 4321;
+	const dir = typeof flags.dir === "string" ? flags.dir : undefined;
+	const studio = await startStudio({ port, scanDir: dir, openBrowser: Boolean(flags.open) });
+	log(`demoreel studio running at ${studio.url}`);
+	if (process.env.DEMOREEL_STUDIO_TOKEN) log("access token enabled (DEMOREEL_STUDIO_TOKEN): open <url>/?token=<TOKEN> once");
+	log("press Ctrl+C to stop");
+	await new Promise<void>((resolve) => {
+		const stop = () => {
+			void studio.close().finally(resolve);
+		};
+		process.once("SIGINT", stop);
+		process.once("SIGTERM", stop);
+	});
+}
+
+async function cmdMerge({ positionals, flags }: ParsedArgs) {
+	const res = await mergeClips({
+		clips: positionals,
+		name: typeof flags.name === "string" ? flags.name : undefined,
+		outPath: typeof flags.out === "string" ? flags.out : undefined,
+		sheet: flags.sheet !== false,
+		log,
+	});
+	const sizeMb = `${(res.bytes / 1e6).toFixed(2)} MB`;
+	log(`merged ${res.clipCount} clips -> ${res.outputPath} (${fmt(res.durationMs)}, ${sizeMb})`);
+	if (res.vttPath) log(`subtitles: ${res.vttPath}`);
+	if (res.sheetPath) log(`sheet: ${res.sheetPath}`);
 }
 
 async function cmdLogin({ positionals, flags }: ParsedArgs) {
@@ -538,6 +575,8 @@ export async function main(argv = process.argv.slice(2)): Promise<void> {
 		gif: cmdGif,
 		frame: cmdFrame,
 		mcp: cmdMcp,
+		studio: cmdStudio,
+		merge: cmdMerge,
 		inspect: cmdInspect,
 		login: cmdLogin,
 		init: cmdInit,

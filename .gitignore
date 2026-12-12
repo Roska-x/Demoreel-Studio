@@ -5,3 +5,8 @@ out/
 *.tgz
 .frames/
 eval/out/
+.demoreel/
+*.part
+.vaapi-*/
+.env
+.env.*

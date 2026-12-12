@@ -19,6 +19,7 @@ export interface CommandSpec {
 }
 
 const gpu: FlagSpec = { type: "boolean", description: "force GPU on/off (default: auto-detect, fall back to software)" };
+const vaapi: FlagSpec = { type: "boolean", description: "render via Intel QuickSync/VA-API FFmpeg hardware compositor (15x faster, cool CPU)" };
 const fps: FlagSpec = { type: "number", value: "N", description: "output frame rate (default 30)" };
 const quality: FlagSpec = { type: "string", value: "Q", description: "medium (720p) | good (1080p, default) | source" };
 const verbose: FlagSpec = { type: "boolean", alias: "v", description: "print browser console output" };
@@ -37,6 +38,7 @@ export const COMMANDS: Record<string, CommandSpec> = {
 			gif: { type: "boolean", description: "also export a palette-optimised GIF next to the MP4" },
 			sheet: { type: "boolean", description: "write a contact sheet after rendering (default)" },
 			gpu,
+			vaapi,
 			fps,
 			quality,
 			"trim-idle": trimIdle,
@@ -44,8 +46,9 @@ export const COMMANDS: Record<string, CommandSpec> = {
 			viewport: { type: "string", value: "WxH", description: "override the scenario viewport, e.g. 1280x720" },
 			state: { type: "string", value: "FILE", description: "Playwright storageState JSON (overrides scenario.storageState)" },
 			"dry-run": { type: "boolean", description: "run the scenario fast without ffmpeg, recording, or writing files" },
-			"voice-provider": { type: "string", value: "NAME", description: "override voiceover TTS provider: edge (free) | openai | elevenlabs | gemini | cartesia | deepgram" },
-			voice: { type: "string", value: "ID", description: "override voiceover voice ID" },
+			"voice-provider": { type: "string", value: "NAME", description: "override voiceover TTS provider: edge (free) | openai | elevenlabs | gemini | cartesia | deepgram | fish" },
+			voice: { type: "string", value: "ID", description: "override voiceover voice ID (or Fish Audio reference_id)" },
+			"voice-model": { type: "string", value: "MODEL", description: "override voiceover model (e.g. s3-pro for Fish Audio)" },
 			"no-voice": { type: "boolean", description: "skip voiceover TTS synthesis for this run" },
 			music: { type: "string", value: "PATH|URL", description: "background music bed (local audio file or HTTP(S) URL)" },
 			"music-provider": { type: "string", value: "NAME", description: "AI background music provider: elevenlabs | gemini (Lyria)" },
@@ -68,6 +71,7 @@ export const COMMANDS: Record<string, CommandSpec> = {
 			"music-prompt": { type: "string", value: "TEXT", description: "prompt for AI background music generation" },
 			"no-music": { type: "boolean", description: "disable background music for this render" },
 			gpu,
+			vaapi,
 			fps,
 			quality,
 			verbose,
@@ -88,6 +92,7 @@ export const COMMANDS: Record<string, CommandSpec> = {
 			"show-keys": { type: "boolean", description: "toggle keycap HUD overlays for scene.press() shortcuts" },
 			render: { type: "boolean", description: "render the MP4 afterwards" },
 			gpu,
+			vaapi,
 			fps,
 			quality,
 			verbose,
@@ -133,6 +138,26 @@ export const COMMANDS: Record<string, CommandSpec> = {
 		description: "start the demoreel MCP server over stdio (for Cursor, Claude, Antigravity, etc.)",
 		positionals: { min: 0, max: 0 },
 		flags: {},
+	},
+	studio: {
+		usage: "studio [--port 4321] [--dir out]",
+		description: "launch the local live Studio web UI (live monitor, timeline, clip unifier, Fish Audio voice browser)",
+		positionals: { min: 0, max: 0 },
+		flags: {
+			port: { type: "number", alias: "p", value: "PORT", description: "HTTP port on 127.0.0.1 (default 4321)" },
+			dir: { type: "string", alias: "d", value: "DIR", description: "extra directory to scan for clips (default ./out)" },
+			open: { type: "boolean", description: "open Studio automatically in the default browser" },
+		},
+	},
+	merge: {
+		usage: "merge <clip1> <clip2> [...clips]",
+		description: "unify multiple rendered clip directories or MP4s into one video + merged .vtt",
+		positionals: { min: 2, max: 50 },
+		flags: {
+			out: { type: "string", alias: "o", value: "PATH", description: "output MP4 or directory (default out/<name>/<name>.mp4)" },
+			name: { type: "string", value: "NAME", description: 'output clip name (default "unified-demo")' },
+			sheet: { type: "boolean", description: "write a contact sheet after merging (default)" },
+		},
 	},
 	inspect: {
 		usage: "inspect <url|scenario.ts|js>",

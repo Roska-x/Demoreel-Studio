@@ -6,7 +6,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { Locator, Page } from "playwright";
+import { findSavedSite, siteSessionPath, upsertSavedSite } from "./config.ts";
+import { DemoreelError } from "./env.ts";
 import { easeAimed, makePath, mulberry32, type Point, sleep, travelDuration } from "./motion.ts";
+import { fillLoginForm } from "./sites.ts";
 import type {
 	ActionRecord,
 	ArrowAnnotation,
@@ -335,6 +338,7 @@ export class Scene {
 	private voiceConfig: VoiceConfig;
 	private voiceSynthesizer: VoiceSynthesizer | null;
 	private voiceOutDir: string | null;
+	private onAction: ((a: ActionRecord) => void) | null;
 	private lastVoiceEndMs = 0;
 	pacing: PacingOptions;
 	/** The underlying Playwright page, for anything the Scene API does not cover. */
@@ -352,6 +356,7 @@ export class Scene {
 			voice?: VoiceConfig;
 			voiceSynthesizer?: VoiceSynthesizer;
 			voiceOutDir?: string;
+			onAction?: (a: ActionRecord) => void;
 			fast?: boolean;
 		} = {},
 	) {
@@ -365,6 +370,7 @@ export class Scene {
 		this.voiceConfig = opts.voice ?? {};
 		this.voiceSynthesizer = opts.voiceSynthesizer ?? null;
 		this.voiceOutDir = opts.voiceOutDir ?? null;
+		this.onAction = opts.onAction ?? null;
 		this.clickRipple = opts.clickRipple
 			? {
 					color: (typeof opts.clickRipple === "object" ? opts.clickRipple.color : undefined) ?? "rgba(96, 165, 250, 0.9)",
@@ -546,10 +552,50 @@ export class Scene {
 	private record(a: Omit<ActionRecord, "endMs"> & { endMs?: number }) {
 		const rec: ActionRecord = { ...a, endMs: a.endMs ?? this.now() };
 		this.actions.push(rec);
+		this.onAction?.(rec);
 		return rec;
 	}
 
 	// ---- public API ---------------------------------------------------------------------------
+
+	/**
+	 * Signs in off-camera (before recording starts) using a site saved in `~/.config/demoreel/config.json`
+	 * (`demoreel studio` -> Sitios & Accesos). Credentials stay out of `.scenario.ts`, logs, and video frames.
+	 */
+	async loginWithSite(siteIdOrName: string, opts: { waitAfterMs?: number; saveSession?: boolean } = {}) {
+		const site = findSavedSite(siteIdOrName);
+		if (!site) {
+			throw new DemoreelError(
+				`saved site not found: "${siteIdOrName}"`,
+				"save the site in `demoreel studio` -> Sitios & Accesos",
+			);
+		}
+		const targetUrl = site.loginUrl || site.url;
+		await this.page.goto(targetUrl, { waitUntil: "domcontentloaded" });
+		await this.page.waitForLoadState("networkidle", { timeout: 6000 }).catch(() => {});
+		await fillLoginForm(
+			this.page,
+			{ email: site.email, password: site.password },
+			{ submit: true, waitAfterMs: this.fast ? 300 : (opts.waitAfterMs ?? 1500) },
+		);
+		if (opts.saveSession !== false && !this.fast) {
+			try {
+				const statePath = siteSessionPath(site.id);
+				fs.mkdirSync(path.dirname(statePath), { recursive: true, mode: 0o700 });
+				const state = await this.page.context().storageState();
+				fs.writeFileSync(statePath, JSON.stringify(state, null, 2), { mode: 0o600 });
+				try {
+					fs.chmodSync(statePath, 0o600);
+				} catch {
+					// ignore
+				}
+				upsertSavedSite({ ...site, storageStatePath: statePath });
+			} catch {
+				// ignore session write failures during recording
+			}
+		}
+		return { url: site.url, finalUrl: this.page.url() };
+	}
 
 	async goto(url: string, opts: { waitUntil?: "load" | "domcontentloaded" | "networkidle" } = {}) {
 		const startMs = this.now();
