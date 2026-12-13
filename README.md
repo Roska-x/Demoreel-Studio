@@ -1,15 +1,15 @@
-# demoreel
+# Demoreel Studio
+
+> Fork y extensión de [**phil65/demoreel**](https://github.com/phil65/demoreel) (MIT, por Philipp Temminghoff), potenciado con **Demoreel Studio**: interfaz web local en tiempo real, edición de voz en timeline con Fish Audio, música multi-pista con auto-ducking, SFX procedurales, gráficos minimalistas animados a 30fps, subtítulos quemados, exportador vertical 9:16 y Google Colab.
 
 Videos demo de producto como código ("videos as code"). Escribes un escenario corto de
 Playwright y demoreel lo graba en Chromium headless, agrega un cursor suave y zoom automático
 sobre cada clic o campo, y renderiza un MP4 con el exporter de
-[OpenScreen](https://github.com/siddharthvaddem/openscreen). Sin grabador de pantalla y sin
-editor de timeline: cambias el guion y lo ejecutas otra vez.
+[OpenScreen](https://github.com/siddharthvaddem/openscreen). Sin grabador de pantalla: cambias el
+guion y lo ejecutas otra vez, o pulís voces, música, gráficos y subtítulos desde **Demoreel Studio**.
 
-**Nuevo: [Demoreel Studio](#demoreel-studio)**, la app web local para ver grabaciones en vivo,
-revisar la timeline, re-renderizar sin volver a grabar, unificar clips, elegir voces de
-Fish Audio y guardar accesos a sitios. Funciona junto al servidor MCP de demoreel, que se
-conecta con Claude, Cursor, OpenCode, Antigravity y cualquier agente compatible con MCP.
+Funciona junto al servidor MCP de demoreel, que se conecta con Claude Code, Cursor, OpenCode,
+Antigravity y cualquier agente compatible con MCP.
 
 ![demo: grabado, con zoom y renderizado por demoreel](docs/assets/local-demo.gif)
 
@@ -81,22 +81,24 @@ administrar accesos a sitios.
 ### Levantar la app
 
 ```bash
-# paquete publicado
-npx @phil65/demoreel studio --open
-
-# puerto y directorio de clips personalizados
-npx @phil65/demoreel studio --port 4400 --dir ./out
-
-# desde este repositorio (cambios locales)
+# clonar este repositorio (incluye Demoreel Studio y todas las funciones nuevas)
+git clone https://github.com/Roska-x/Demoreel-Studio.git
+cd Demoreel-Studio
 npm ci
 npx playwright install chromium
 npm run build
-node dist/cli.js studio --open
+
+# iniciar Demoreel Studio
+node dist/cli.js studio --port 4400 --dir ./out --open
 ```
 
-Por defecto abre `http://127.0.0.1:4321` y escucha **solo en loopback**. El flag `--open` abre
-el navegador automáticamente; `--dir` agrega un directorio extra al escaneo de clips (además de
-`./out`).
+Por defecto abre `http://127.0.0.1:4321` (o el puerto indicado con `--port`) y escucha **solo en
+loopback**. El flag `--open` abre el navegador automáticamente; `--dir` agrega un directorio extra
+al escaneo de clips (además de `./out`).
+
+> Nota: `npx @phil65/demoreel` ejecuta el paquete npm original del proyecto base (sin Demoreel
+> Studio). Para usar Studio y las extensiones de este fork, ejecutalo desde este repositorio con
+> `node dist/cli.js studio ...`.
 
 ### Token de acceso para túneles
 
@@ -273,13 +275,24 @@ npx skills add phil65/demoreel
 La narración usa `@phil65/anyvoice` y por defecto funciona con **Edge TTS gratis**, sin API keys.
 Fish Audio es opcional y aporta voces clonadas o de la biblioteca con calidad de estudio.
 
-### Configurar
+### Configurar tu API Key de Fish Audio
 
-1. Consigue una API key en [fish.audio](https://fish.audio).
-2. Guárdala en Studio → **API Key & Config**, o expórtala como `FISH_API_KEY`.
-3. Elige la voz en Studio → **Voces Fish Audio** (búsqueda, preview y selección), o consulta
-   `list_fish_voices` desde tu agente.
-4. Usa el `reference_id` de la voz en el escenario:
+1. Crea tu API key en [fish.audio](https://fish.audio).
+2. **Dónde colocarla (nunca dentro del repositorio):**
+   - **Opción recomendada (desde la app):** abre Demoreel Studio → pestaña **API Key & Config**,
+     pega tu `FISH_API_KEY` (`sk-fish-...`), elige el modelo (`s2.1-pro-free` en plan gratuito o
+     `s3-pro` en plan pago) y guarda. Se almacena **fuera del repo**, en
+     `~/.config/demoreel/config.json` con permisos `0600` (solo lectura/escritura para tu usuario).
+   - **Opción por terminal (variable de entorno):**
+     ```bash
+     export FISH_API_KEY="sk-fish-tu-api-key"
+     ```
+   - **Opción en Google Colab:** agrega el secreto `FISH_API_KEY` en el panel **Secrets (🔑)** de
+     Colab antes de ejecutar `colab/Demoreel_Studio_Colab.ipynb`.
+3. Elige tu voz en Studio → **Voces Fish Audio** (buscador, preview con frase personalizada y
+   selección en un clic), o consulta `list_fish_voices` desde tu agente MCP.
+4. Usa el `reference_id` de la voz en tu escenario (o déjalo vacío para tomar la voz guardada en
+   Studio):
 
 ```ts
 export default defineScenario({
@@ -622,8 +635,12 @@ Si un paso falla, `demoreel inspect` indica qué acción falló y sigue imprimie
 - Studio está pensado para correr en tu máquina (loopback). Para exponerlo, usa
   `DEMOREEL_STUDIO_TOKEN`.
 
-## Licencia
+## Licencia y créditos
 
-MIT. El renderer precompilado incluye código sin modificar de
-[OpenScreen](https://github.com/siddharthvaddem/openscreen) (MIT) y paquetes npm listados en
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (textos de licencia en `licenses/`).
+MIT (ver [LICENSE](LICENSE)).
+
+- **Proyecto base:** fork de [phil65/demoreel](https://github.com/phil65/demoreel) (Copyright © 2026
+  Philipp Temminghoff, licencia MIT).
+- **Motor de export:** el renderer precompilado incluye código sin modificar de
+  [OpenScreen](https://github.com/siddharthvaddem/openscreen) (MIT) y paquetes npm listados en
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) (textos de licencia en `licenses/`).
