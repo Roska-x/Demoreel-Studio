@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
 
 permissions:
@@ -76,6 +76,8 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Ensure ffmpeg
+        run: command -v ffmpeg >/dev/null 2>&1 || brew install ffmpeg
       - run: npm ci
       - name: Build (renderer bundle + library)
         run: npm run build

@@ -635,6 +635,12 @@ Si un paso falla, `demoreel inspect` indica qué acción falló y sigue imprimie
 - Studio está pensado para correr en tu máquina (loopback). Para exponerlo, usa
   `DEMOREEL_STUDIO_TOKEN`.
 
+## Contribuir
+
+¡Las contribuciones son bienvenidas! Podés abrir un Issue para reportar bugs o proponer ideas, o
+hacer un Fork y enviar un Pull Request hacia `master`. Consultá [CONTRIBUTING.md](CONTRIBUTING.md)
+para ver cómo levantar el entorno local, correr los tests y seguir las convenciones del proyecto.
+
 ## Licencia y créditos
 
 MIT (ver [LICENSE](LICENSE)).
