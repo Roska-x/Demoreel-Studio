@@ -212,7 +212,116 @@ export interface VoiceCue {
 	timings: WordTiming[];
 	/** Duration of the paired action callback in `scene.say(text, fn)` (ms), if any. */
 	actionDurationMs?: number;
+	/** Optional per-cue voice ID override (used when regenerated from Studio). */
+	voiceId?: string;
+	/** Optional per-cue speed override (used when regenerated from Studio). */
+	speed?: number;
 }
+
+export type SfxPreset = "pop" | "whoosh" | "chime" | "sparkle" | "click" | "thud" | "ping";
+
+export interface SfxEvent {
+	id: string;
+	preset: SfxPreset;
+	/** Output/timeline timestamp in ms. */
+	timeMs: number;
+	/** Gain multiplier (`0..1.5`, default `0.65`). */
+	volume?: number;
+	label?: string;
+	source?: "manual" | "auto-zoom" | "auto-click" | "auto-image" | "auto-metric";
+}
+
+export interface AutoSfxConfig {
+	onZoom?: boolean;
+	onClick?: boolean;
+	onImage?: boolean;
+	onMetric?: boolean;
+	volume?: number;
+}
+
+export type OverlayEffect = "pop" | "slide-up" | "slide-left" | "slide-right" | "fade" | "zoom" | "float";
+
+export type OverlayTheme = "neon" | "obsidian-gold" | "crimson" | "arctic" | "minimal-light" | "glass" | "dark";
+
+export type ChartKind = "line" | "bar" | "donut";
+
+export interface ChartDatum {
+	label: string;
+	value: number;
+	color?: string;
+}
+
+export interface StudioImageOverlay {
+	id: string;
+	kind: "image";
+	/** Local asset filename (in `~/.config/demoreel/assets/`), absolute path, or data URL. */
+	src: string;
+	/** Stage-percent coordinates (`0..100`). */
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+	startMs: number;
+	endMs: number;
+	effect: OverlayEffect;
+	borderRadius?: number;
+	shadow?: boolean;
+	sfx?: SfxPreset | "none";
+	label?: string;
+}
+
+export interface StudioMetricOverlay {
+	id: string;
+	kind: "metric";
+	title: string;
+	subtitle?: string;
+	value: string;
+	prefix?: string;
+	suffix?: string;
+	delta?: string;
+	/** Optional mini animated trend line values underneath the KPI number. */
+	sparkline?: number[];
+	theme?: OverlayTheme;
+	accentColor?: string;
+	countUp?: boolean;
+	/** Stage-percent coordinates (`0..100`). */
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+	startMs: number;
+	endMs: number;
+	effect: OverlayEffect;
+	sfx?: SfxPreset | "none";
+}
+
+export interface StudioChartOverlay {
+	id: string;
+	kind: "chart";
+	chartType: ChartKind;
+	title: string;
+	subtitle?: string;
+	badge?: string;
+	data: ChartDatum[];
+	unitPrefix?: string;
+	unitSuffix?: string;
+	theme?: OverlayTheme;
+	accentColor?: string;
+	showGrid?: boolean;
+	/** Stage-percent coordinates (`0..100`). */
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+	startMs: number;
+	endMs: number;
+	effect: OverlayEffect;
+	sfx?: SfxPreset | "none";
+}
+
+export type StudioOverlay = StudioImageOverlay | StudioMetricOverlay | StudioChartOverlay;
+
+export type CaptionStyle = "minimal" | "neon-karaoke" | "editorial";
 
 export interface RecordingResult {
 	videoPath: string;

@@ -14,11 +14,14 @@ import type { CursorStyle } from "./render.ts";
 import type {
 	ActionRecord,
 	ArrowAnnotation,
+	AutoSfxConfig,
 	BlurAnnotation,
 	Caption,
 	CursorSample,
 	ImageAnnotation,
+	SfxEvent,
 	SpeedRegion,
+	StudioOverlay,
 	TrimRegion,
 	Viewport,
 	VoiceCue,
@@ -47,6 +50,7 @@ export interface Timeline {
 		cursor?: CursorStyle;
 		voice?: Omit<VoiceConfig, "apiKey">;
 		music?: Omit<MusicConfig, "apiKey">;
+		autoSfx?: AutoSfxConfig;
 	};
 	actions: ActionRecord[];
 	zoomRegions: ZoomRegion[];
@@ -57,6 +61,8 @@ export interface Timeline {
 	arrows?: ArrowAnnotation[];
 	images?: ImageAnnotation[];
 	voiceCues?: VoiceCue[];
+	sfxEvents?: SfxEvent[];
+	studioOverlays?: StudioOverlay[];
 	timings: Record<string, number>;
 	files: { recording: string; cursor: string; project: string; marks: string; video: string; vtt?: string };
 	/** Recording-clock times of captured frames (visual changes). */

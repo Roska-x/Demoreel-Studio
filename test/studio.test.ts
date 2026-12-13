@@ -154,6 +154,9 @@ describe("demoreel studio server", () => {
 			const html = await htmlRes.text();
 			expect(html).toContain("Demoreel Studio");
 			expect(html).toContain("#b6ff00");
+			// Verify inline Studio <script> compiles with zero JS syntax errors
+			const inlineJs = html.slice(html.indexOf("<script>") + 8, html.lastIndexOf("</script>"));
+			expect(() => new Function(inlineJs)).not.toThrow();
 
 			const stateRes = await fetch(`${studio.url}/api/state`);
 			expect(stateRes.status).toBe(200);
@@ -215,6 +218,122 @@ describe("demoreel studio server", () => {
 				headers: { Cookie: cookie.split(";")[0] },
 			});
 			expect(withCookie.status).toBe(200);
+		} finally {
+			await studio.close();
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+
+	it("serves SFX presets/preview, music & asset libraries, overlays save, and instant audio remux", async () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demoreel-studio-v2-"));
+		process.env.XDG_CONFIG_HOME = path.join(tmp, "xdg");
+		const clipDir = path.join(tmp, "demo-clip");
+		fs.mkdirSync(clipDir, { recursive: true });
+		const mp4 = path.join(clipDir, "demo-clip.mp4");
+		await run(ffmpegBin(), [
+			"-y",
+			"-loglevel",
+			"error",
+			"-f",
+			"lavfi",
+			"-i",
+			"color=c=0x111114:s=320x180:d=2.0:r=15",
+			"-f",
+			"lavfi",
+			"-i",
+			"anullsrc=r=48000:cl=stereo:d=2.0",
+			"-c:v",
+			"libx264",
+			"-c:a",
+			"aac",
+			"-shortest",
+			mp4,
+		]);
+		fs.writeFileSync(path.join(clipDir, "demo-clip.vtt"), "WEBVTT\n\n00:00:00.200 --> 00:00:01.000\nHola estudio.\n");
+
+		const studio = await startStudio({ port: 0, scanDir: tmp });
+		try {
+			// 1. SFX presets & preview WAV
+			const presetsRes = await fetch(`${studio.url}/api/sfx/presets`);
+			expect(presetsRes.status).toBe(200);
+			const presetsData = (await presetsRes.json()) as { presets: Array<{ id: string }> };
+			expect(presetsData.presets.length).toBe(7);
+
+			const wavRes = await fetch(`${studio.url}/api/sfx/preview?preset=chime`);
+			expect(wavRes.status).toBe(200);
+			expect(wavRes.headers.get("content-type")).toBe("audio/wav");
+			const wavBuf = Buffer.from(await wavRes.arrayBuffer());
+			expect(wavBuf.subarray(0, 4).toString("ascii")).toBe("RIFF");
+
+			// 2. Upload WAV track into persistent music library
+			const upMusic = await fetch(`${studio.url}/api/music/upload`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ filename: "ambient-loop.wav", dataBase64: wavBuf.toString("base64") }),
+			});
+			expect(upMusic.status).toBe(200);
+			const libRes = await fetch(`${studio.url}/api/music/library`);
+			const libData = (await libRes.json()) as { tracks: Array<{ name: string }> };
+			expect(libData.tracks.some((t) => t.name === "ambient-loop.wav")).toBe(true);
+
+			// 3. Upload 1x1 PNG image asset into persistent asset library
+			const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+			const upAsset = await fetch(`${studio.url}/api/assets/upload`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ filename: "badge.png", dataBase64: tinyPng }),
+			});
+			expect(upAsset.status).toBe(200);
+			const assetRes = await fetch(`${studio.url}/api/assets/file?name=badge.png`);
+			expect(assetRes.status).toBe(200);
+
+			// 4. Save animated KPI metric + image overlays on clip timeline
+			const saveOv = await fetch(`${studio.url}/api/clip-overlays-save`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					outDir: clipDir,
+					overlays: [
+						{
+							id: "ov-1",
+							kind: "metric",
+							title: "Ahorro mensual",
+							value: "35",
+							prefix: "+",
+							suffix: "%",
+							delta: "+12% este mes",
+							startMs: 300,
+							endMs: 1800,
+							x: 72,
+							y: 10,
+							width: 24,
+							height: 16,
+							effect: "pop",
+							theme: "neon",
+							sfx: "chime",
+						},
+					],
+				}),
+			});
+			expect(saveOv.status).toBe(200);
+
+			// 5. Apply multi-track looped ducked music + auto-SFX onto clip via -c:v copy
+			const applyAudio = await fetch(`${studio.url}/api/clip-audio-apply`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					outDir: clipDir,
+					music: { enabled: true, tracks: ["ambient-loop.wav"], volume: 0.2, duck: 0.25, loop: true },
+					autoSfx: { onZoom: true, onImage: true, onMetric: true, onClick: false, volume: 0.55 },
+					sfxEvents: [{ id: "sfx-manual-1", preset: "sparkle", timeMs: 800, volume: 0.6 }],
+				}),
+			});
+			expect(applyAudio.status).toBe(200);
+			const audioRes = (await applyAudio.json()) as { ok: boolean; musicMuxed: boolean; sfxMuxed: number };
+			expect(audioRes.ok).toBe(true);
+			expect(audioRes.musicMuxed).toBe(true);
+			expect(audioRes.sfxMuxed).toBe(2); // 1 auto-metric chime + 1 manual sparkle
+			expect(fs.existsSync(path.join(clipDir, "demo-clip.voice-orig.m4a"))).toBe(true);
 		} finally {
 			await studio.close();
 			fs.rmSync(tmp, { recursive: true, force: true });

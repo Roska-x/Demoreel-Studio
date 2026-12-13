@@ -6,11 +6,13 @@ import { describe, expect, it } from "vitest";
 import {
 	bucketMusicDurationMs,
 	buildDuckingVolumeExpr,
+	buildPlaylistBed,
 	extractLyriaAudio,
 	muxAudioTracks,
 	normalizeMusicConfig,
 	resolveMusicTrack,
 } from "../src/music.ts";
+import { deriveAutoSfxEvents, SFX_PRESETS, synthesizeSfxWav } from "../src/sfx.ts";
 
 function makeSineWav(durationSec = 0.8, freqHz = 220, sampleRate = 24000): Buffer {
 	const numSamples = Math.round(durationSec * sampleRate);
@@ -244,5 +246,116 @@ describe("muxAudioTracks (real ffmpeg)", () => {
 		} finally {
 			fs.rmSync(tmp, { recursive: true, force: true });
 		}
+	});
+
+	it.skipIf(!hasFfmpeg)("stitches multi-track playlist bed with crossfade and mixes SFX + ducking", async () => {
+		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "demoreel-playlist-sfx-"));
+		try {
+			const videoPath = path.join(tmp, "master.mp4");
+			const mk = spawnSync("ffmpeg", [
+				"-y",
+				"-loglevel",
+				"error",
+				"-f",
+				"lavfi",
+				"-i",
+				"color=c=0x0b0b0c:s=320x180:d=3.0:r=15",
+				"-c:v",
+				"libx264",
+				"-pix_fmt",
+				"yuv420p",
+				videoPath,
+			]);
+			expect(mk.status).toBe(0);
+
+			const t1 = path.join(tmp, "track1.wav");
+			const t2 = path.join(tmp, "track2.wav");
+			fs.writeFileSync(t1, makeSineWav(0.9, 220));
+			fs.writeFileSync(t2, makeSineWav(0.9, 330));
+
+			const bed = await buildPlaylistBed([t1, t2], { crossfadeMs: 250, cacheDir: path.join(tmp, "bed-cache") });
+			expect(fs.existsSync(bed)).toBe(true);
+			expect(fs.statSync(bed).size).toBeGreaterThan(44);
+
+			const voiceWav = path.join(tmp, "voice-orig.wav");
+			fs.writeFileSync(voiceWav, makeSineWav(2.0, 520));
+
+			const res = await muxAudioTracks(videoPath, {
+				voiceAudioPath: voiceWav,
+				voiceSpansSec: [[0.5, 1.5]],
+				musicPaths: [t1, t2],
+				music: { volume: 0.22, duck: 0.2, loop: true, crossfadeMs: 250 },
+				sfxEvents: [
+					{ id: "s1", preset: "chime", timeMs: 300, volume: 0.6 },
+					{ id: "s2", preset: "whoosh", timeMs: 1600, volume: 0.5 },
+				],
+				outputDurationMs: 3000,
+				baseDir: tmp,
+				writeVtt: false,
+			});
+
+			expect(res.audioMuxed).toBe(true);
+			expect(res.musicMuxed).toBe(true);
+			expect(res.sfxMuxed).toBe(2);
+		} finally {
+			fs.rmSync(tmp, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("procedural SFX synthesizer & auto-SFX scheduler", () => {
+	it("synthesizes valid 48kHz stereo PCM WAV buffers for all 7 presets", () => {
+		expect(SFX_PRESETS.length).toBe(7);
+		for (const p of SFX_PRESETS) {
+			const buf = synthesizeSfxWav(p.id);
+			expect(buf.subarray(0, 4).toString("ascii")).toBe("RIFF");
+			expect(buf.subarray(8, 12).toString("ascii")).toBe("WAVE");
+			expect(buf.readUInt16LE(22)).toBe(2); // stereo
+			expect(buf.readUInt32LE(24)).toBe(48000); // 48kHz
+			expect(buf.length).toBeGreaterThan(44);
+		}
+	});
+
+	it("derives automatic SFX events for overlays, zoom regions, and clicks", () => {
+		const events = deriveAutoSfxEvents({
+			autoSfx: { onZoom: true, onClick: true, onImage: true, onMetric: true, volume: 0.6 },
+			zoomRegions: [{ id: "z1", startMs: 1500, endMs: 3000, depth: 3, focus: { cx: 0.5, cy: 0.5 } }],
+			actions: [{ kind: "click", startMs: 400, arriveMs: 650, endMs: 700, point: { x: 100, y: 100 }, label: "Cobrar" }],
+			overlays: [
+				{
+					id: "m1",
+					kind: "metric",
+					title: "Ventas hoy",
+					value: "145.000",
+					prefix: "$",
+					startMs: 2000,
+					endMs: 5000,
+					x: 72,
+					y: 8,
+					width: 24,
+					height: 16,
+					effect: "pop",
+					theme: "neon",
+				},
+				{
+					id: "i1",
+					kind: "image",
+					src: "logo.png",
+					startMs: 3000,
+					endMs: 6000,
+					x: 10,
+					y: 12,
+					width: 20,
+					height: 20,
+					effect: "slide-up",
+					sfx: "sparkle",
+				},
+			],
+		});
+		expect(events.map((e) => e.preset)).toEqual(["click", "whoosh", "chime", "sparkle"]);
+		expect(events[0].timeMs).toBe(650);
+		expect(events[1].timeMs).toBe(1200); // zoom startMs - 300ms
+		expect(events[2].timeMs).toBe(2000);
+		expect(events[3].timeMs).toBe(3000);
 	});
 });

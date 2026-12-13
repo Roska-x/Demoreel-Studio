@@ -60,6 +60,7 @@ export {
 } from "./voice.ts";
 export {
 	buildDuckingVolumeExpr,
+	buildPlaylistBed,
 	MUSIC_PROVIDERS,
 	type MusicConfig,
 	type MusicInput,
@@ -70,6 +71,27 @@ export {
 	type ResolvedMusicTrack,
 	resolveMusicTrack,
 } from "./music.ts";
+export {
+	defaultSfxCacheDir,
+	deriveAutoSfxEvents,
+	ensureSfxWavFile,
+	isSfxPreset,
+	SFX_PRESETS,
+	type SfxPresetMeta,
+	synthesizeSfxWav,
+} from "./sfx.ts";
+export { bakeStudioOverlays, probeVideoSize, studioAssetsDir, studioMusicDir } from "./overlays.ts";
+export {
+	formatCountUpValue,
+	parseChartDataString,
+	renderChartCardBody,
+	renderChartSvg,
+	renderMetricCardBody,
+	resolveThemeTokens,
+	type ThemeTokens,
+	wrapOverlayHtmlDoc,
+} from "./charts.ts";
+export { buildStyledAss, burnCaptionsToVideo, exportVerticalReel, generateYoutubeChapters } from "./captions-export.ts";
 export { DEFAULT_ZOOM_OPTIONS, DEPTH_SCALES, deriveZoomRegions, depthForBox, normalizeDepth, type ZoomOptions } from "./zoom.ts";
 export { DEFAULT_IDLE_OPTIONS, deriveIdleRegions, idleIntervals, type IdleOptions, sourceToOutputMs } from "./idle.ts";
 export {

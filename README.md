@@ -53,19 +53,21 @@ npx @phil65/demoreel run add-task.scenario.ts
 
 ## Novedades de esta versión
 
-- **Demoreel Studio**: monitor en vivo, timeline interactiva, rezoom/render, unificador de
-  clips y selector de voces Fish Audio en una app local.
-- **Fish Audio TTS**: narración con voces clonadas o de la biblioteca (`provider: "fish"`),
-  búsqueda y preview desde Studio o MCP, y caché SHA-256 en disco.
-- **Sitios y accesos**: guarda URL, login, correo, contraseña y notas una sola vez; inicia
-  sesión automática o manualmente y reutiliza las cookies en grabaciones e inspecciones.
-- **Telemetría en vivo**: cualquier grabación de la CLI o de un agente publica estado, eventos,
-  frames y clips en `~/.config/demoreel/live/`; Studio los muestra en tiempo real.
-- **Unificación de clips**: concatena varios módulos en un solo MP4 con stream-copy cuando es
-  compatible, re-encodea cuando hace falta y fusiona los `.vtt` con offsets exactos.
-- **Token de acceso** para exponer Studio por túneles (ngrok, cloudflared) sin dejarlo abierto.
-- **Render por hardware Intel QuickSync / VA-API** (`--vaapi`) para renders 1080p rápidos y con
-  bajo consumo de CPU.
+- **Demoreel Studio (5 paneles de post-producción)**: monitor en vivo, timeline interactiva de 5 carriles (`Zooms`, `Voz`, `Overlays`, `Música/SFX`, `Acciones`), edición instantánea de voz, música multi-pista, gráficos animados y exportación multi-formato en una app web local (negro obsidiana + `#B6FF00`).
+- **Edición y regeneración de voz en el timeline (~2s)**: hacé clic en cualquier bloque de `Voz`, editá el texto, tiempo de inicio o velocidad, regenerá **solo ese cue** con Fish Audio o Edge TTS y re-mezclá el MP4 con `-c:v copy` (sin re-renderizar video), con alertas automáticas de solapamiento.
+- **Música de fondo multi-pista + Auto-Loop + Auto-Ducking**: biblioteca persistente (`~/.config/demoreel/music/`) para subir MP3/WAV/M4A/OGG, armar playlists ordenadas con crossfade suave, repetir en bucle automático si el video es más largo y bajar el volumen suavemente cada vez que habla la narración (compatible con capítulos sueltos y videos unificados).
+- **Sintetizador de efectos de sonido (SFX) sin licencias**: 7 presets procedurales 48kHz estéreo (`pop`, `whoosh`, `chime`, `sparkle`, `click`, `thud`, `ping`) con preview en vivo, inserción manual en playhead y **Auto-SFX** al aparecer zooms, clics, imágenes o métricas.
+- **Gráficos minimalistas y métricas KPI animadas (horneado real 30fps)**:
+  - **KPIs animados**: conteo numérico (`count-up`) + mini curva *sparkline* animada.
+  - **Gráficos finos animados**: **Línea subiendo** (curva bezier con punto luminoso trazador), **Barras finas** (crecimiento escalonado) y **Pastel / Donut fino** (barrido radial + porcentaje central animado).
+  - **5 paletas editoriales** (`Verde Flúor`, `Obsidian Gold`, `Bordó Franco`, `Arctic Glass`, `Papel Minimal`), **imágenes con efectos**, **drag-and-drop directo sobre el video** para posicionar y respaldo limpio `.base.mp4` para re-editar sin perder calidad.
+- **Exportación Fase 2 (Redes y YouTube)**:
+  - **Subtítulos quemados (Burn-in ASS)**: estilos `Neon Karaoke` (palabra activa en `#B6FF00`), `Minimalista` y `Editorial`.
+  - **Exportador Vertical 9:16 (`1080×1920`)**: genera Reels, YouTube Shorts y TikToks con fondo difuminado elegante y subtítulos abajo.
+  - **Capítulos YouTube automáticos**: timestamps listos para copiar (`00:00 Inicio`, etc.) desde clips o cues de voz.
+  - **Zoom manual en playhead**: agregá o quitá regiones de zoom directo en el timeline.
+- **Fish Audio TTS + Sitios y accesos**: voces clonadas o de biblioteca con caché SHA-256, bóveda local de credenciales (`~/.config/demoreel/config.json`, `0600`) con login headless/manual y reuso de cookies.
+- **Google Colab + Token de acceso**: notebook listo en `colab/Demoreel_Studio_Colab.ipynb` para renderizar en la nube con ngrok + `DEMOREEL_STUDIO_TOKEN`, además de aceleración local **Intel QuickSync / VA-API**.
 
 ## Demoreel Studio
 
@@ -74,7 +76,7 @@ grabaciones en vivo lanzadas por cualquier agente MCP o por la CLI, revisar la t
 clip, re-renderizar sin volver a grabar, unificar módulos, buscar voces de Fish Audio y
 administrar accesos a sitios.
 
-![Demoreel Studio: monitor en vivo, timeline interactiva, ajustes de zoom y clips](brave_screenshot.png)
+![Demoreel Studio: timeline interactiva, gráficos minimalistas animados, KPIs y panel Export](docs/assets/studio-charts.png)
 
 ### Levantar la app
 
@@ -109,11 +111,16 @@ Abre una vez la URL de Studio (local o la del túnel) con `?token=un-token-largo
 una cookie `HttpOnly`/`SameSite=Strict`, elimina el token de la URL y protege todas las rutas.
 También acepta `Authorization: Bearer <token>` para integraciones.
 
-### Las cuatro pestañas
+### Las cuatro vistas principales y los 5 paneles del inspector
 
-| pestaña | qué hace |
+| vista | qué hace |
 | --- | --- |
-| **Studio & Timeline** | Monitor en vivo (frames por SSE), modos Video final / Captura cruda / Contact sheet, timeline con carriles de zooms, recortes, voz y acciones, ajustes de zoom/corte con **Rezoom & Render**, y barra de clips para seleccionar y unificar. |
+| **Studio & Timeline** | Monitor en vivo (SSE), modos Video final / Captura cruda / Contact sheet, timeline de 5 carriles (`Zooms`, `Voz`, `Overlays`, `Música/SFX`, `Acciones`), drag-and-drop de overlays sobre el reproductor, unificador de clips y los **5 paneles del inspector**: |
+| ↳ `🎙️ Voz` | Clic en cualquier bloque de voz en la timeline para editar texto, inicio o velocidad y regenerar solo ese cue en ~2s (`-c:v copy`), agregar voces nuevas en playhead o borrar cues. |
+| ↳ `🎵 Audio` | Biblioteca y playlist multi-pista de música de fondo con crossfade, auto-loop y auto-ducking + 7 SFX procedurales con preview y toggles Auto-SFX. |
+| ↳ `✨ Gráficos` | KPIs animados con sparkline, gráficos finos animados (**Línea subiendo**, **Barras finas**, **Pastel / Donut**) e imágenes con efectos; preview a 60fps, drag-and-drop en el video y horneado real a 30fps. |
+| ↳ `🎯 Zoom` | Agregar/eliminar zooms manuales en el playhead, configurar auto-zoom/trimIdle/HUD y lanzar **Rezoom & Render** + log de actividad en vivo. |
+| ↳ `📤 Export` | Quemar subtítulos estilizados (`Neon Karaoke`, `Minimalista`, `Editorial`), exportar **Reel Vertical 9:16 (`1080×1920`)**, copiar **Capítulos YouTube** y descargar archivos generados. |
 | **Sitios & Accesos** | Guarda sitios con URL principal, URL de login, correo/usuario, contraseña y notas. Permite login automático headless o login manual en ventana visible (2FA, OAuth, CAPTCHA) y guarda las cookies de sesión. |
 | **Voces Fish Audio** | Busca voces de la biblioteca pública o tus voces clonadas, filtra por idioma/etiqueta, escucha una vista previa con la frase que quieras y elige voz, modelo, velocidad y latencia por defecto. |
 | **API Key & Config** | Guarda la API key de Fish Audio (enmascarada), la voz por defecto y el modelo. La configuración es global y la comparten Studio, la CLI y todos los agentes MCP. |

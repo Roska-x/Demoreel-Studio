@@ -8,26 +8,34 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { readTimeline, rezoom } from "./compose.ts";
+import { burnCaptionsToVideo, exportVerticalReel, generateYoutubeChapters } from "./captions-export.ts";
+import { readTimeline, rezoom, type Timeline } from "./compose.ts";
 import { deleteSavedSite, listSavedSites, maskSecret, readUserConfig, toPublicSite, type UserConfig, upsertSavedSite, writeUserConfig } from "./config.ts";
+import { ffmpegBin, run } from "./env.ts";
 import { resolveFishApiKey, searchFishVoices } from "./fish.ts";
 import {
 	type ClipRegistryEntry,
+	emitLiveEvent,
 	liveEventsPath,
 	liveFramePath,
 	liveStatusPath,
 	readClipRegistry,
 	readLiveStatus,
 	readRecentLiveEvents,
+	registerClip,
+	updateLiveStatus,
 } from "./live.ts";
 import { mergeClips } from "./merge.ts";
+import { type MusicConfig, muxAudioTracks } from "./music.ts";
+import { bakeStudioOverlays, studioAssetsDir, studioMusicDir } from "./overlays.ts";
 import { renderProject } from "./render.ts";
 import { resolveInRoot, sendFile } from "./server.ts";
-import { reviewSheet } from "./sheet.ts";
+import { deriveAutoSfxEvents, isSfxPreset, SFX_PRESETS, synthesizeSfxWav } from "./sfx.ts";
+import { probeDuration, reviewSheet } from "./sheet.ts";
 import { autoLoginSite, manualLoginSite } from "./sites.ts";
 import { renderStudioHtml } from "./studio-ui.ts";
-import type { Depth } from "./types.ts";
-import { createFishVoiceSynthesizer } from "./voice.ts";
+import type { AutoSfxConfig, CaptionStyle, Depth, SfxEvent, StudioOverlay, VoiceCue } from "./types.ts";
+import { createFishVoiceSynthesizer, createVoiceSynthesizer } from "./voice.ts";
 import type { ZoomOptions } from "./zoom.ts";
 
 export interface StudioOptions {
@@ -82,13 +90,13 @@ export interface StudioClipSummary extends ClipRegistryEntry {
 	sheetRel?: string;
 }
 
-function readBodyJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+function readBodyJson(req: http.IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<Record<string, unknown>> {
 	return new Promise((resolve, reject) => {
 		const chunks: Buffer[] = [];
 		let size = 0;
 		req.on("data", (c: Buffer) => {
 			size += c.length;
-			if (size > 2 * 1024 * 1024) {
+			if (size > maxBytes) {
 				reject(new Error("request body too large"));
 				req.destroy();
 				return;
@@ -257,6 +265,189 @@ function isAllowedSampleUrl(raw: string): boolean {
 	}
 }
 
+function safeFileName(raw: string, allowedExts: string[]): string {
+	const base = path.basename(raw).replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+/, "");
+	const ext = path.extname(base).toLowerCase();
+	if (!base || !allowedExts.includes(ext)) {
+		throw new Error(`extensión no permitida (${ext || "ninguna"}); permitidas: ${allowedExts.join(", ")}`);
+	}
+	return base;
+}
+
+function parseVttSpansSec(vttPath: string): Array<[number, number]> {
+	if (!fs.existsSync(vttPath)) return [];
+	const raw = fs.readFileSync(vttPath, "utf8").replace(/\r\n/g, "\n");
+	const spans: Array<[number, number]> = [];
+	const toSec = (ts: string) => {
+		const p = ts.trim().split(":");
+		if (p.length === 3) return Number(p[0]) * 3600 + Number(p[1]) * 60 + Number(p[2]);
+		if (p.length === 2) return Number(p[0]) * 60 + Number(p[1]);
+		return 0;
+	};
+	for (const line of raw.split("\n")) {
+		if (!line.includes("-->")) continue;
+		const [a, b] = line.split("-->").map((s) => s.trim().split(/\s+/)[0]);
+		const s = toSec(a);
+		const e = toSec(b);
+		if (e > s) spans.push([s, e]);
+	}
+	return spans;
+}
+
+function resolveClipVideoPath(outDir: string, tl?: Timeline | null): string | null {
+	if (tl?.files?.video) {
+		const cand = path.join(outDir, tl.files.video);
+		if (fs.existsSync(cand)) return cand;
+	}
+	const mp4s = fs.readdirSync(outDir).filter((f) => f.endsWith(".mp4") && f !== "recording.mp4" && !f.endsWith(".base.mp4")).sort();
+	return mp4s.length > 0 ? path.join(outDir, mp4s[0]) : null;
+}
+
+async function ensureClipTimeline(outDir: string): Promise<{ tl: Timeline; tlPath: string; videoPath: string }> {
+	const tlPath = path.join(outDir, "timeline.json");
+	if (fs.existsSync(tlPath)) {
+		const tl = readTimeline(outDir);
+		const videoPath = resolveClipVideoPath(outDir, tl);
+		if (!videoPath) throw new Error("No se encontró el MP4 renderizado del clip");
+		return { tl, tlPath, videoPath };
+	}
+	// Synthesize a lightweight timeline.json for merged videos so audio/music/SFX/overlays work on them too
+	const videoPath = resolveClipVideoPath(outDir, null);
+	if (!videoPath) throw new Error("No se encontró ningún MP4 en la carpeta del clip");
+	const durSec = await probeDuration(videoPath);
+	const durMs = Math.round(durSec * 1000);
+	const stem = path.basename(videoPath, ".mp4");
+	const vttCand = `${stem}.vtt`;
+	const tl: Timeline = {
+		version: 1,
+		scenario: stem,
+		createdAt: new Date().toISOString(),
+		durationMs: durMs,
+		outputDurationMs: durMs,
+		frameCount: 0,
+		viewport: { width: 1920, height: 1080 },
+		frameSize: { width: 1920, height: 1080 },
+		options: { zoom: {}, look: {}, trimIdle: false },
+		actions: [],
+		zoomRegions: [],
+		trimRegions: [],
+		speedRegions: [],
+		captions: [],
+		voiceCues: [],
+		sfxEvents: [],
+		studioOverlays: [],
+		timings: {},
+		files: {
+			recording: path.basename(videoPath),
+			cursor: "",
+			project: "",
+			marks: "",
+			video: path.basename(videoPath),
+			...(fs.existsSync(path.join(outDir, vttCand)) ? { vtt: vttCand } : {}),
+		},
+		frameTimes: [],
+	};
+	fs.writeFileSync(tlPath, JSON.stringify(tl, null, 2));
+	return { tl, tlPath, videoPath };
+}
+
+function resolveMusicTrackPaths(music?: MusicConfig): string[] {
+	if (!music || music.enabled === false) return [];
+	const libDir = studioMusicDir();
+	const raw = music.tracks?.length ? music.tracks : music.src ? [music.src] : [];
+	const out: string[] = [];
+	for (const entry of raw) {
+		const trimmed = String(entry ?? "").trim();
+		if (!trimmed) continue;
+		if (path.isAbsolute(trimmed) && fs.existsSync(trimmed)) {
+			out.push(trimmed);
+		} else {
+			const inLib = path.join(libDir, path.basename(trimmed));
+			if (fs.existsSync(inLib)) out.push(inLib);
+		}
+	}
+	return out;
+}
+
+/** Re-muxes voice cues (or preserved voice track), multi-track music playlist, and SFX in ~1-2s (`-c:v copy`). */
+async function remuxClipAudio(outDir: string): Promise<{
+	audioMuxed: boolean;
+	musicMuxed: boolean;
+	sfxMuxed: number;
+	vttPath?: string;
+	videoPath: string;
+}> {
+	const { tl, videoPath } = await ensureClipTimeline(outDir);
+	const outDurMs = tl.outputDurationMs > 0 ? tl.outputDurationMs : Math.round((await probeDuration(videoPath)) * 1000);
+	const hasCueWavs = (tl.voiceCues ?? []).some((c) => {
+		const p = path.isAbsolute(c.audioFile) ? c.audioFile : path.resolve(outDir, c.audioFile);
+		return Boolean(c.audioFile) && fs.existsSync(p);
+	});
+
+	// For merged videos without per-cue WAVs, preserve clean voice-only track once so music/SFX remixing never compounds
+	let voiceAudioPath: string | undefined;
+	let voiceSpansSec: Array<[number, number]> | undefined;
+	if (!hasCueWavs) {
+		const origVoice = videoPath.replace(/\.mp4$/i, ".voice-orig.m4a");
+		if (!fs.existsSync(origVoice)) {
+			await run(ffmpegBin(), ["-y", "-loglevel", "error", "-i", videoPath, "-vn", "-c:a", "copy", origVoice]).catch(() => {});
+		}
+		if (fs.existsSync(origVoice)) voiceAudioPath = origVoice;
+		const vttFile = videoPath.replace(/\.mp4$/i, ".vtt");
+		voiceSpansSec = parseVttSpansSec(vttFile);
+	}
+
+	const musicPaths = resolveMusicTrackPaths(tl.options?.music);
+	const autoSfxEvents = deriveAutoSfxEvents({
+		autoSfx: tl.options?.autoSfx,
+		zoomRegions: tl.zoomRegions,
+		actions: tl.actions,
+		overlays: tl.studioOverlays,
+	});
+	const manualSfx = (tl.sfxEvents ?? []).filter((e) => e.source !== "auto-zoom" && e.source !== "auto-click" && e.source !== "auto-image" && e.source !== "auto-metric");
+	const allSfx: SfxEvent[] = [...manualSfx, ...autoSfxEvents];
+
+	const res = await muxAudioTracks(videoPath, {
+		voiceCues: tl.voiceCues,
+		voiceAudioPath,
+		voiceSpansSec,
+		musicPaths,
+		music: tl.options?.music,
+		sfxEvents: allSfx,
+		outputDurationMs: outDurMs,
+		baseDir: outDir,
+		trims: tl.trimRegions,
+		speeds: tl.speedRegions,
+		writeVtt: hasCueWavs && tl.options?.voice?.captions !== "off",
+	});
+
+	registerClip({
+		name: tl.scenario,
+		outDir,
+		videoPath,
+		vttPath: res.vttPath,
+		durationMs: outDurMs,
+		zoomCount: tl.zoomRegions?.length ?? 0,
+		trimCount: tl.trimRegions?.length ?? 0,
+		voiceCount: tl.voiceCues?.length ?? 0,
+		actionCount: tl.actions?.length ?? 0,
+	});
+	return { ...res, videoPath };
+}
+
+function listLibraryFiles(dir: string, allowedExts: string[]) {
+	if (!fs.existsSync(dir)) return [];
+	return fs
+		.readdirSync(dir)
+		.filter((f) => allowedExts.includes(path.extname(f).toLowerCase()))
+		.map((name) => {
+			const full = path.join(dir, name);
+			const st = fs.statSync(full);
+			return { name, bytes: st.size, updatedAt: st.mtimeMs };
+		})
+		.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
 export function startStudio(opts: StudioOptions = {}): Promise<StudioServer> {
 	const scanDirs = [path.resolve("out")];
 	if (opts.scanDir) scanDirs.unshift(path.resolve(opts.scanDir));
@@ -382,8 +573,308 @@ export function startStudio(opts: StudioOptions = {}): Promise<StudioServer> {
 				if (!dir) return sendJson(res, 400, { error: "dir is required" });
 				const clips = collectStudioClips(scanDirs);
 				const allowed = clips.find((c) => path.resolve(c.outDir) === path.resolve(dir));
-				if (!allowed || !allowed.timelinePath) return sendJson(res, 404, { error: "timeline not found" });
-				sendJson(res, 200, readTimeline(allowed.outDir));
+				if (!allowed) return sendJson(res, 404, { error: "clip not found" });
+				const { tl } = await ensureClipTimeline(allowed.outDir);
+				sendJson(res, 200, tl);
+				return;
+			}
+
+			// ---- Voice Cue Live Editing & Regeneration (~2s audio remux, no video re-render) ----
+			if (req.method === "POST" && url.pathname === "/api/clip-voice-update") {
+				const body = await readBodyJson(req);
+				const outDir = path.resolve(String(body.outDir ?? ""));
+				const clips = collectStudioClips(scanDirs);
+				if (!clips.some((c) => c.outDir === outDir)) return sendJson(res, 403, { error: "clip directory not registered" });
+				const cueId = String(body.cueId ?? "").trim();
+				const text = String(body.text ?? "").trim();
+				if (!cueId || !text) return sendJson(res, 400, { error: "cueId and text are required" });
+
+				const { tl, tlPath } = await ensureClipTimeline(outDir);
+				const cues = tl.voiceCues ?? [];
+				const cue = cues.find((c) => c.id === cueId);
+				if (!cue) return sendJson(res, 404, { error: `voice cue not found: ${cueId}` });
+
+				const textChanged = cue.text !== text;
+				const nextStartMs = body.startMs !== undefined && Number.isFinite(Number(body.startMs)) ? Math.max(0, Math.round(Number(body.startMs))) : cue.startMs;
+				const nextSpeed = body.speed !== undefined && Number.isFinite(Number(body.speed)) ? Math.min(2, Math.max(0.5, Number(body.speed))) : cue.speed;
+				const nextVoiceId = typeof body.voiceId === "string" && body.voiceId.trim() ? body.voiceId.trim() : cue.voiceId;
+				const shouldRegen = Boolean(body.regenerate) || textChanged || nextSpeed !== cue.speed || nextVoiceId !== cue.voiceId;
+
+				cue.text = text;
+				cue.startMs = nextStartMs;
+				if (nextSpeed !== undefined) cue.speed = nextSpeed;
+				if (nextVoiceId !== undefined) cue.voiceId = nextVoiceId;
+
+				if (shouldRegen) {
+					updateLiveStatus({ phase: "muxing", scenario: tl.scenario, outDir, progress: 50, message: `Regenerando voz ${cueId}...` });
+					const userCfg = readUserConfig();
+					const voiceCfg = {
+						provider: (tl.options?.voice?.provider ?? (userCfg.fishApiKey ? "fish" : "edge")) as "fish" | "edge",
+						model: typeof body.model === "string" && body.model.trim() ? body.model.trim() : (tl.options?.voice?.model ?? userCfg.fishModel ?? "s2.1-pro-free"),
+						voice: nextVoiceId ?? tl.options?.voice?.voice ?? userCfg.fishVoiceId,
+						speed: nextSpeed ?? tl.options?.voice?.speed ?? userCfg.fishSpeed ?? 1.08,
+					};
+					const synth = createVoiceSynthesizer(voiceCfg);
+					const audio = await synth.synthesize(text, { voice: voiceCfg.voice, speed: voiceCfg.speed });
+					const voiceDir = path.join(outDir, "voice");
+					fs.mkdirSync(voiceDir, { recursive: true });
+					const relFile = cue.audioFile || path.join("voice", `${cue.id}.wav`);
+					const absWav = path.isAbsolute(relFile) ? relFile : path.join(outDir, relFile);
+					fs.mkdirSync(path.dirname(absWav), { recursive: true });
+					fs.writeFileSync(absWav, audio.wav);
+					cue.audioFile = relFile;
+					cue.durationMs = Math.round(audio.durationMs);
+					cue.timings = audio.timings;
+				}
+				cue.endMs = cue.startMs + cue.durationMs;
+				cues.sort((a, b) => a.startMs - b.startMs);
+				tl.voiceCues = cues;
+				fs.writeFileSync(tlPath, JSON.stringify(tl, null, 2));
+
+				const mux = await remuxClipAudio(outDir);
+				updateLiveStatus({ phase: "done", scenario: tl.scenario, outDir, progress: 100, message: `Voz ${cueId} regenerada y aplicada` });
+				emitLiveEvent({ phase: "done", scenario: tl.scenario, kind: "voice-edit", message: `Voz ${cueId} actualizada (${(cue.durationMs / 1000).toFixed(1)}s)` });
+				sendJson(res, 200, { ok: true, cue, timeline: tl, ...mux });
+				return;
+			}
+
+			if (req.method === "POST" && url.pathname === "/api/clip-voice-add") {
+				const body = await readBodyJson(req);
+				const outDir = path.resolve(String(body.outDir ?? ""));
+				const clips = collectStudioClips(scanDirs);
+				if (!clips.some((c) => c.outDir === outDir)) return sendJson(res, 403, { error: "clip directory not registered" });
+				const text = String(body.text ?? "").trim();
+				const startMs = Math.max(0, Math.round(Number(body.startMs ?? 0)));
+				if (!text) return sendJson(res, 400, { error: "text is required" });
+
+				const { tl, tlPath } = await ensureClipTimeline(outDir);
+				const cues = tl.voiceCues ?? [];
+				const id = `cue-${String(cues.length + 1).padStart(2, "0")}-${Date.now().toString(36).slice(-3)}`;
+				const userCfg = readUserConfig();
+				const speed = body.speed !== undefined && Number.isFinite(Number(body.speed)) ? Number(body.speed) : (tl.options?.voice?.speed ?? userCfg.fishSpeed ?? 1.08);
+				const voiceId = typeof body.voiceId === "string" && body.voiceId.trim() ? body.voiceId.trim() : (tl.options?.voice?.voice ?? userCfg.fishVoiceId);
+				const model = typeof body.model === "string" && body.model.trim() ? body.model.trim() : (tl.options?.voice?.model ?? userCfg.fishModel ?? "s2.1-pro-free");
+				const synth = createVoiceSynthesizer({
+					provider: (tl.options?.voice?.provider ?? (userCfg.fishApiKey ? "fish" : "edge")) as "fish" | "edge",
+					model,
+					voice: voiceId,
+					speed,
+				});
+				const audio = await synth.synthesize(text, { voice: voiceId, speed });
+				const relFile = path.join("voice", `${id}.wav`);
+				fs.mkdirSync(path.join(outDir, "voice"), { recursive: true });
+				fs.writeFileSync(path.join(outDir, relFile), audio.wav);
+
+				const cue: VoiceCue = {
+					id,
+					text,
+					startMs,
+					endMs: startMs + Math.round(audio.durationMs),
+					durationMs: Math.round(audio.durationMs),
+					audioFile: relFile,
+					timings: audio.timings,
+					voiceId,
+					speed,
+				};
+				cues.push(cue);
+				cues.sort((a, b) => a.startMs - b.startMs);
+				tl.voiceCues = cues;
+				fs.writeFileSync(tlPath, JSON.stringify(tl, null, 2));
+				const mux = await remuxClipAudio(outDir);
+				emitLiveEvent({ phase: "done", scenario: tl.scenario, kind: "voice-add", message: `Nueva voz ${id} agregada` });
+				sendJson(res, 200, { ok: true, cue, timeline: tl, ...mux });
+				return;
+			}
+
+			if (req.method === "POST" && url.pathname === "/api/clip-voice-delete") {
+				const body = await readBodyJson(req);
+				const outDir = path.resolve(String(body.outDir ?? ""));
+				const clips = collectStudioClips(scanDirs);
+				if (!clips.some((c) => c.outDir === outDir)) return sendJson(res, 403, { error: "clip directory not registered" });
+				const cueId = String(body.cueId ?? "").trim();
+				const { tl, tlPath } = await ensureClipTimeline(outDir);
+				tl.voiceCues = (tl.voiceCues ?? []).filter((c) => c.id !== cueId);
+				fs.writeFileSync(tlPath, JSON.stringify(tl, null, 2));
+				const mux = await remuxClipAudio(outDir);
+				sendJson(res, 200, { ok: true, timeline: tl, ...mux });
+				return;
+			}
+
+			// ---- Music Library (upload, list, delete, stream) ----
+			if (req.method === "GET" && url.pathname === "/api/music/library") {
+				sendJson(res, 200, { tracks: listLibraryFiles(studioMusicDir(), [".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus"]) });
+				return;
+			}
+
+			if (req.method === "POST" && url.pathname === "/api/music/upload") {
+				const body = await readBodyJson(req, 40 * 1024 * 1024);
+				const filename = safeFileName(String(body.filename ?? ""), [".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus"]);
+				const b64 = String(body.dataBase64 ?? "").replace(/^data:[^;]+;base64,/, "");
+				if (!b64) return sendJson(res, 400, { error: "dataBase64 is required" });
+				const dest = path.join(studioMusicDir(), filename);
+				fs.writeFileSync(dest, Buffer.from(b64, "base64"));
+				sendJson(res, 200, { ok: true, name: filename, tracks: listLibraryFiles(studioMusicDir(), [".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus"]) });
+				return;
+			}
+
+			if (req.method === "DELETE" && url.pathname === "/api/music/library") {
+				const name = path.basename(url.searchParams.get("name") ?? "");
+				const target = resolveInRoot(studioMusicDir(), name);
+				if (target && fs.existsSync(target)) fs.rmSync(target, { force: true });
+				sendJson(res, 200, { ok: true, tracks: listLibraryFiles(studioMusicDir(), [".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".opus"]) });
+				return;
+			}
+
+			if (req.method === "GET" && url.pathname === "/api/music/file") {
+				const name = path.basename(url.searchParams.get("name") ?? "");
+				const target = resolveInRoot(studioMusicDir(), name);
+				if (!target) return sendJson(res, 404, { error: "track not found" });
+				sendFile(req, res, target);
+				return;
+			}
+
+			// ---- Procedural SFX Presets & Preview ----
+			if (req.method === "GET" && url.pathname === "/api/sfx/presets") {
+				sendJson(res, 200, { presets: SFX_PRESETS });
+				return;
+			}
+
+			if (req.method === "GET" && url.pathname === "/api/sfx/preview") {
+				const preset = String(url.searchParams.get("preset") ?? "pop");
+				if (!isSfxPreset(preset)) return sendJson(res, 400, { error: "unknown SFX preset" });
+				const wav = synthesizeSfxWav(preset);
+				res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": wav.length, "Cache-Control": "public, max-age=3600" });
+				res.end(wav);
+				return;
+			}
+
+			// ---- Instant Audio Mix Apply (Music Playlist + Auto-Ducking + Loop + SFX via -c:v copy) ----
+			if (req.method === "POST" && url.pathname === "/api/clip-audio-apply") {
+				const body = await readBodyJson(req);
+				const outDir = path.resolve(String(body.outDir ?? ""));
+				const clips = collectStudioClips(scanDirs);
+				if (!clips.some((c) => c.outDir === outDir)) return sendJson(res, 403, { error: "clip directory not registered" });
+				const { tl, tlPath } = await ensureClipTimeline(outDir);
+
+				if (body.music !== undefined) {
+					const m = (body.music ?? {}) as Record<string, unknown>;
+					const tracks = Array.isArray(m.tracks) ? m.tracks.map(String).filter(Boolean) : [];
+					tl.options.music = {
+						enabled: m.enabled !== false && (tracks.length > 0 || Boolean(m.src)),
+						tracks,
+						...(typeof m.src === "string" && m.src ? { src: m.src } : {}),
+						volume: Number.isFinite(Number(m.volume)) ? Number(m.volume) : 0.2,
+						duck: Number.isFinite(Number(m.duck)) ? Number(m.duck) : 0.25,
+						loop: m.loop !== false,
+						crossfadeMs: Number.isFinite(Number(m.crossfadeMs)) ? Number(m.crossfadeMs) : 1200,
+						fadeInMs: Number.isFinite(Number(m.fadeInMs)) ? Number(m.fadeInMs) : 800,
+						fadeOutMs: Number.isFinite(Number(m.fadeOutMs)) ? Number(m.fadeOutMs) : 1500,
+					};
+				}
+				if (body.autoSfx !== undefined) {
+					const a = (body.autoSfx ?? {}) as Record<string, unknown>;
+					const autoSfx: AutoSfxConfig = {
+						onZoom: Boolean(a.onZoom),
+						onClick: Boolean(a.onClick),
+						onImage: a.onImage !== false,
+						onMetric: a.onMetric !== false,
+						volume: Number.isFinite(Number(a.volume)) ? Number(a.volume) : 0.55,
+					};
+					tl.options.autoSfx = autoSfx;
+				}
+				if (Array.isArray(body.sfxEvents)) {
+					tl.sfxEvents = body.sfxEvents
+						.filter((e): e is SfxEvent => Boolean(e && typeof e === "object" && isSfxPreset(String((e as SfxEvent).preset))))
+						.map((e, i) => ({
+							id: String(e.id || `sfx-${i + 1}`),
+							preset: e.preset,
+							timeMs: Math.max(0, Math.round(Number(e.timeMs) || 0)),
+							volume: Number.isFinite(Number(e.volume)) ? Number(e.volume) : 0.6,
+							label: e.label ? String(e.label) : undefined,
+							source: "manual",
+						}));
+				}
+				fs.writeFileSync(tlPath, JSON.stringify(tl, null, 2));
+
+				updateLiveStatus({ phase: "muxing", scenario: tl.scenario, outDir, progress: 65, message: "Mezclando música con ducking y SFX..." });
+				const mux = await remuxClipAudio(outDir);
+				updateLiveStatus({ phase: "done", scenario: tl.scenario, outDir, progress: 100, message: "Audio actualizado en 2s" });
+				emitLiveEvent({
+					phase: "done",
+					scenario: tl.scenario,
+					kind: "audio-remix",
+					message: `Audio aplicado (${mux.musicMuxed ? "música + ducking" : "sin música"}, ${mux.sfxMuxed} SFX)`,
+				});
+				sendJson(res, 200, { ok: true, timeline: tl, ...mux });
+				return;
+			}
+
+			// ---- Image Assets Library (for animated overlays) ----
+			if (req.method === "GET" && url.pathname === "/api/assets/list") {
+				sendJson(res, 200, { assets: listLibraryFiles(studioAssetsDir(), [".png", ".jpg", ".jpeg", ".webp", ".svg"]) });
+				return;
+			}
+
+			if (req.method === "POST" && url.pathname === "/api/assets/upload") {
+				const body = await readBodyJson(req, 16 * 1024 * 1024);
+				const filename = safeFileName(String(body.filename ?? ""), [".png", ".jpg", ".jpeg", ".webp", ".svg"]);
+				const b64 = String(body.dataBase64 ?? "").replace(/^data:[^;]+;base64,/, "");
+				if (!b64) return sendJson(res, 400, { error: "dataBase64 is required" });
+				fs.writeFileSync(path.join(studioAssetsDir(), filename), Buffer.from(b64, "base64"));
+				sendJson(res, 200, { ok: true, name: filename, assets: listLibraryFiles(studioAssetsDir(), [".png", ".jpg", ".jpeg", ".webp", ".svg"]) });
+				return;
+			}
+
+			if (req.method === "DELETE" && url.pathname === "/api/assets/file") {
+				const name = path.basename(url.searchParams.get("name") ?? "");
+				const target = resolveInRoot(studioAssetsDir(), name);
+				if (target && fs.existsSync(target)) fs.rmSync(target, { force: true });
+				sendJson(res, 200, { ok: true, assets: listLibraryFiles(studioAssetsDir(), [".png", ".jpg", ".jpeg", ".webp", ".svg"]) });
+				return;
+			}
+
+			if (req.method === "GET" && url.pathname === "/api/assets/file") {
+				const name = path.basename(url.searchParams.get("name") ?? "");
+				const target = resolveInRoot(studioAssetsDir(), name);
+				if (!target) return sendJson(res, 404, { error: "asset not found" });
+				sendFile(req, res, target);
+				return;
+			}
+
+			// ---- Visual Overlays (Animated Images & KPI Metric Cards) ----
+			if (req.method === "POST" && url.pathname === "/api/clip-overlays-save") {
+				const body = await readBodyJson(req);
+				const outDir = path.resolve(String(body.outDir ?? ""));
+				const clips = collectStudioClips(scanDirs);
+				if (!clips.some((c) => c.outDir === outDir)) return sendJson(res, 403, { error: "clip directory not registered" });
+				const { tl, tlPath } = await ensureClipTimeline(outDir);
+				tl.studioOverlays = Array.isArray(body.overlays) ? (body.overlays as StudioOverlay[]) : [];
+				fs.writeFileSync(tlPath, JSON.stringify(tl, null, 2));
+				if (body.syncAudio) {
+					await remuxClipAudio(outDir);
+				}
+				sendJson(res, 200, { ok: true, timeline: tl });
+				return;
+			}
+
+			if (req.method === "POST" && url.pathname === "/api/clip-overlays-bake") {
+				const body = await readBodyJson(req);
+				const outDir = path.resolve(String(body.outDir ?? ""));
+				const clips = collectStudioClips(scanDirs);
+				if (!clips.some((c) => c.outDir === outDir)) return sendJson(res, 403, { error: "clip directory not registered" });
+				const { tl, tlPath, videoPath } = await ensureClipTimeline(outDir);
+				if (Array.isArray(body.overlays)) {
+					tl.studioOverlays = body.overlays as StudioOverlay[];
+					fs.writeFileSync(tlPath, JSON.stringify(tl, null, 2));
+				}
+				const overlays = tl.studioOverlays ?? [];
+				updateLiveStatus({ phase: "rendering", scenario: tl.scenario, outDir, progress: 55, message: `Horneando ${overlays.length} overlays animados...` });
+				const baked = await bakeStudioOverlays(videoPath, overlays);
+				const mux = await remuxClipAudio(outDir);
+				await reviewSheet(videoPath, { outDir, frames: 12, framesheet: "off" }).catch(() => {});
+				updateLiveStatus({ phase: "done", scenario: tl.scenario, outDir, progress: 100, message: `Overlays horneados (${baked.overlayCount}) + audio sincronizado` });
+				emitLiveEvent({ phase: "done", scenario: tl.scenario, kind: "overlays-baked", message: `${baked.overlayCount} overlays horneados en ${(baked.durationMs / 1000).toFixed(1)}s` });
+				sendJson(res, 200, { ok: true, baked, mux, timeline: tl });
 				return;
 			}
 
@@ -412,6 +903,133 @@ export function startStudio(opts: StudioOptions = {}): Promise<StudioServer> {
 				});
 				await reviewSheet(rendered.outputPath, { outDir, marks: resRezoom.marksPath, frames: 12, framesheet: "off" });
 				sendJson(res, 200, { ok: true, outputPath: rendered.outputPath, renderMs: rendered.renderMs });
+				return;
+			}
+
+			// ---- Phase 2: Manual Zoom Regions on Timeline ----
+			if (req.method === "POST" && url.pathname === "/api/clip-zoom-add") {
+				const body = await readBodyJson(req);
+				const outDir = path.resolve(String(body.outDir ?? ""));
+				const clips = collectStudioClips(scanDirs);
+				if (!clips.some((c) => c.outDir === outDir)) return sendJson(res, 403, { error: "clip directory not registered" });
+				const { tl, tlPath } = await ensureClipTimeline(outDir);
+				const startMs = Math.max(0, Math.round(Number(body.startMs ?? 0)));
+				const durationMs = Math.max(800, Math.round(Number(body.durationMs ?? 2500)));
+				const depth = Math.min(6, Math.max(1, Math.round(Number(body.depth ?? 3)))) as Depth;
+				const cx = Math.min(0.95, Math.max(0.05, Number(body.cx ?? 0.5)));
+				const cy = Math.min(0.95, Math.max(0.05, Number(body.cy ?? 0.5)));
+				const region = {
+					id: `zoom-manual-${Date.now().toString(36)}`,
+					startMs,
+					endMs: startMs + durationMs,
+					depth,
+					focus: { cx, cy },
+				};
+				tl.zoomRegions = [...(tl.zoomRegions ?? []), region].sort((a, b) => a.startMs - b.startMs);
+				fs.writeFileSync(tlPath, JSON.stringify(tl, null, 2));
+				sendJson(res, 200, { ok: true, region, timeline: tl });
+				return;
+			}
+
+			if (req.method === "POST" && url.pathname === "/api/clip-zoom-delete") {
+				const body = await readBodyJson(req);
+				const outDir = path.resolve(String(body.outDir ?? ""));
+				const clips = collectStudioClips(scanDirs);
+				if (!clips.some((c) => c.outDir === outDir)) return sendJson(res, 403, { error: "clip directory not registered" });
+				const zoomId = String(body.zoomId ?? "").trim();
+				const { tl, tlPath } = await ensureClipTimeline(outDir);
+				tl.zoomRegions = (tl.zoomRegions ?? []).filter((z) => z.id !== zoomId);
+				fs.writeFileSync(tlPath, JSON.stringify(tl, null, 2));
+				sendJson(res, 200, { ok: true, timeline: tl });
+				return;
+			}
+
+			// ---- Phase 2: Burn-in Stylized Captions (ASS Karaoke / Minimal / Editorial) ----
+			if (req.method === "POST" && url.pathname === "/api/clip-captions-burn") {
+				const body = await readBodyJson(req);
+				const outDir = path.resolve(String(body.outDir ?? ""));
+				const clips = collectStudioClips(scanDirs);
+				if (!clips.some((c) => c.outDir === outDir)) return sendJson(res, 403, { error: "clip directory not registered" });
+				const { tl, videoPath } = await ensureClipTimeline(outDir);
+				const rawStyle = String(body.style ?? "neon-karaoke");
+				const style: CaptionStyle =
+					rawStyle === "minimal" || rawStyle === "editorial" || rawStyle === "neon-karaoke" ? rawStyle : "neon-karaoke";
+				const vttCand = videoPath.replace(/\.mp4$/i, ".vtt");
+				updateLiveStatus({ phase: "rendering", scenario: tl.scenario, outDir, progress: 60, message: `Quemando subtítulos (${style})...` });
+				const result = await burnCaptionsToVideo(videoPath, {
+					voiceCues: tl.voiceCues,
+					vttPath: fs.existsSync(vttCand) ? vttCand : undefined,
+					style,
+				});
+				updateLiveStatus({ phase: "done", scenario: tl.scenario, outDir, progress: 100, message: "Subtítulos quemados listos" });
+				emitLiveEvent({ phase: "done", scenario: tl.scenario, kind: "captions-burn", message: `Exportado ${path.basename(result.outputPath)} (${style})` });
+				sendJson(res, 200, {
+					ok: true,
+					file: path.basename(result.outputPath),
+					url: `/api/clip-file?dir=${encodeURIComponent(outDir)}&file=${encodeURIComponent(path.basename(result.outputPath))}`,
+					durationMs: result.durationMs,
+				});
+				return;
+			}
+
+			// ---- Phase 2: 9:16 Vertical Reels / Shorts / TikTok Exporter ----
+			if (req.method === "POST" && url.pathname === "/api/clip-export-vertical") {
+				const body = await readBodyJson(req);
+				const outDir = path.resolve(String(body.outDir ?? ""));
+				const clips = collectStudioClips(scanDirs);
+				if (!clips.some((c) => c.outDir === outDir)) return sendJson(res, 403, { error: "clip directory not registered" });
+				const { tl, videoPath } = await ensureClipTimeline(outDir);
+				const rawStyle = String(body.captionStyle ?? "neon-karaoke");
+				const captionStyle: CaptionStyle =
+					rawStyle === "minimal" || rawStyle === "editorial" || rawStyle === "neon-karaoke" ? rawStyle : "neon-karaoke";
+				const vttCand = videoPath.replace(/\.mp4$/i, ".vtt");
+				updateLiveStatus({ phase: "rendering", scenario: tl.scenario, outDir, progress: 55, message: "Exportando Vertical 9:16 (Reels/Shorts)..." });
+				const result = await exportVerticalReel(videoPath, {
+					voiceCues: tl.voiceCues,
+					vttPath: fs.existsSync(vttCand) ? vttCand : undefined,
+					burnCaptions: body.burnCaptions !== false,
+					captionStyle,
+				});
+				updateLiveStatus({ phase: "done", scenario: tl.scenario, outDir, progress: 100, message: "Reel 9:16 exportado" });
+				emitLiveEvent({ phase: "done", scenario: tl.scenario, kind: "export-vertical", message: `Exportado ${path.basename(result.outputPath)} (1080×1920)` });
+				sendJson(res, 200, {
+					ok: true,
+					file: path.basename(result.outputPath),
+					width: result.width,
+					height: result.height,
+					url: `/api/clip-file?dir=${encodeURIComponent(outDir)}&file=${encodeURIComponent(path.basename(result.outputPath))}`,
+					durationMs: result.durationMs,
+				});
+				return;
+			}
+
+			// ---- Phase 2: YouTube Chapters + Generated Export Downloads ----
+			if (req.method === "GET" && url.pathname === "/api/clip-chapters") {
+				const outDir = path.resolve(url.searchParams.get("dir") ?? "");
+				const clips = collectStudioClips(scanDirs);
+				const clip = clips.find((c) => c.outDir === outDir);
+				if (!clip) return sendJson(res, 404, { error: "clip not found" });
+				let chapters: string;
+				if (clip.merged) {
+					// Derive chapters from sibling non-merged clips sorted by name
+					const siblings = clips
+						.filter((c) => !c.merged && (c.durationMs ?? 0) > 0)
+						.sort((a, b) => a.name.localeCompare(b.name));
+					chapters = generateYoutubeChapters({ clips: siblings.map((c) => ({ name: c.name, durationMs: c.durationMs ?? 0 })) });
+				} else {
+					const { tl } = await ensureClipTimeline(outDir);
+					chapters = generateYoutubeChapters({ voiceCues: tl.voiceCues });
+				}
+				const exportsList = fs
+					.readdirSync(outDir)
+					.filter((f) => /-9x16\.mp4$|-subbed\.mp4$|\.vtt$|\.ass$/i.test(f))
+					.sort()
+					.map((f) => ({
+						name: f,
+						bytes: fs.statSync(path.join(outDir, f)).size,
+						url: `/api/clip-file?dir=${encodeURIComponent(outDir)}&file=${encodeURIComponent(f)}`,
+					}));
+				sendJson(res, 200, { chapters, exports: exportsList });
 				return;
 			}
 

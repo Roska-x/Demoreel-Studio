@@ -9,7 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { DemoreelError, ffmpegBin, run } from "./env.ts";
 import { sourceToOutputMs } from "./idle.ts";
-import type { SpeedRegion, TrimRegion, VoiceCue } from "./types.ts";
+import type { SfxEvent, SpeedRegion, TrimRegion, VoiceCue } from "./types.ts";
+import { ensureSfxWavFile } from "./sfx.ts";
 import { buildVoiceVtt } from "./voice.ts";
 
 export type MusicProviderName = "elevenlabs" | "gemini";
@@ -19,6 +20,10 @@ export const MUSIC_PROVIDERS: readonly MusicProviderName[] = ["elevenlabs", "gem
 export interface MusicConfig {
 	/** Local audio file path (`.mp3`/`.wav`/`.m4a`/`.ogg`) OR direct `https://` audio URL. */
 	src?: string;
+	/** Ordered playlist of local audio files (or library filenames) played sequentially and looped if needed. */
+	tracks?: string[];
+	/** Crossfade duration between consecutive playlist tracks in ms (default `1200`). */
+	crossfadeMs?: number;
 	/** AI music provider (`"elevenlabs"` or `"gemini"` Lyria). Requires `prompt`. */
 	provider?: MusicProviderName;
 	/** Natural-language music prompt for AI generation (e.g. `"upbeat minimal lo-fi tech bed"`). */
@@ -315,8 +320,16 @@ export function buildDuckingVolumeExpr(
 
 export interface MuxAudioOptions {
 	voiceCues?: VoiceCue[];
+	/** Existing pre-mixed voice-only audio file (e.g. for merged videos without per-cue WAVs). */
+	voiceAudioPath?: string;
+	/** Optional explicit speech spans in seconds (used for ducking when `voiceAudioPath` is provided). */
+	voiceSpansSec?: Array<[number, number]>;
 	musicPath?: string;
+	/** Optional multi-track ordered playlist (stitched with crossfade and looped to match video duration). */
+	musicPaths?: string[];
 	music?: MusicConfig;
+	/** Timed sound effects mixed into the audio track alongside voice and music. */
+	sfxEvents?: SfxEvent[];
 	/** Output video duration in ms (used to trim/fade the music bed). */
 	outputDurationMs: number;
 	baseDir: string;
@@ -326,13 +339,59 @@ export interface MuxAudioOptions {
 }
 
 /**
- * Muxes voiceover cues and/or a background music bed into an MP4 in a single ffmpeg pass
- * (`-c:v copy`, never re-encoding video), with smooth music fades and automatic ducking under speech.
+ * Concatenates multiple music tracks with smooth crossfades into a single cached 48kHz stereo WAV
+ * loop bed, so ffmpeg `-stream_loop -1` seamlessly repeats the entire playlist when the video is longer.
+ */
+export async function buildPlaylistBed(
+	trackPaths: string[],
+	opts: { crossfadeMs?: number; cacheDir?: string } = {},
+): Promise<string> {
+	const existing = trackPaths.filter((p) => p && fs.existsSync(p));
+	if (existing.length === 0) throw new DemoreelError("playlist has no readable audio files");
+	if (existing.length === 1) return existing[0];
+
+	const cfSec = Math.min(4, Math.max(0, (opts.crossfadeMs ?? 1200) / 1000));
+	const cacheDir = opts.cacheDir ?? defaultMusicCacheDir();
+	fs.mkdirSync(cacheDir, { recursive: true });
+	const sig = existing.map((p) => {
+		const st = fs.statSync(p);
+		return `${p}:${st.size}:${Math.round(st.mtimeMs)}`;
+	});
+	const key = sha256(JSON.stringify({ sig, cfSec })).slice(0, 24);
+	const outWav = path.join(cacheDir, `playlist-${key}.wav`);
+	if (fs.existsSync(outWav)) return outWav;
+
+	const args: string[] = ["-y", "-loglevel", "error"];
+	for (const p of existing) args.push("-i", p);
+	const parts: string[] = [];
+	for (let i = 0; i < existing.length; i++) {
+		parts.push(`[${i}:a]aresample=48000,aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS[t${i}]`);
+	}
+	let cur = "t0";
+	for (let i = 1; i < existing.length; i++) {
+		const next = i === existing.length - 1 ? "pout" : `m${i}`;
+		if (cfSec > 0.05) {
+			parts.push(`[${cur}][t${i}]acrossfade=d=${cfSec.toFixed(3)}:c1=tri:c2=tri[${next}]`);
+		} else {
+			parts.push(`[${cur}][t${i}]concat=n=2:v=0:a=1[${next}]`);
+		}
+		cur = next;
+	}
+	const tmpWav = `${outWav}.part.wav`;
+	args.push("-filter_complex", parts.join(";"), "-map", "[pout]", "-c:a", "pcm_s16le", tmpWav);
+	await run(ffmpegBin(), args);
+	fs.renameSync(tmpWav, outWav);
+	return outWav;
+}
+
+/**
+ * Muxes voiceover cues, a single/multi-track looping background music bed with auto-ducking,
+ * and timed UI sound effects into an MP4 in a single ffmpeg pass (`-c:v copy`, never re-encoding video).
  */
 export async function muxAudioTracks(
 	videoPath: string,
 	opts: MuxAudioOptions,
-): Promise<{ audioMuxed: boolean; musicMuxed: boolean; vttPath?: string }> {
+): Promise<{ audioMuxed: boolean; musicMuxed: boolean; sfxMuxed: number; vttPath?: string }> {
 	const trims = opts.trims ?? [];
 	const speeds = opts.speeds ?? [];
 	const cues = opts.voiceCues ?? [];
@@ -344,44 +403,73 @@ export async function muxAudioTracks(
 		}))
 		.filter((entry) => fs.existsSync(entry.wavPath));
 
-	const hasVoice = resolvedVoice.length > 0;
-	const hasMusic = Boolean(opts.musicPath && fs.existsSync(opts.musicPath));
-	if (!hasVoice && !hasMusic) return { audioMuxed: false, musicMuxed: false };
+	const hasCueVoice = resolvedVoice.length > 0;
+	const hasVoiceBed = !hasCueVoice && Boolean(opts.voiceAudioPath && fs.existsSync(opts.voiceAudioPath));
+	const hasVoice = hasCueVoice || hasVoiceBed;
+
+	const rawTracks = (opts.musicPaths?.length ? opts.musicPaths : opts.musicPath ? [opts.musicPath] : []).filter(
+		(p) => p && fs.existsSync(p),
+	);
+	let effectiveMusicPath: string | undefined;
+	if (rawTracks.length > 0 && opts.music?.enabled !== false) {
+		effectiveMusicPath =
+			rawTracks.length === 1
+				? rawTracks[0]
+				: await buildPlaylistBed(rawTracks, { crossfadeMs: opts.music?.crossfadeMs, cacheDir: opts.music?.cacheDir });
+	}
+	const hasMusic = Boolean(effectiveMusicPath && fs.existsSync(effectiveMusicPath));
+
+	// Cap SFX inputs to 60 cleanly so filter graphs stay fast & crisp
+	const sfxEvents = (opts.sfxEvents ?? [])
+		.filter((e) => Number.isFinite(e.timeMs) && e.timeMs >= 0 && e.timeMs <= opts.outputDurationMs + 500)
+		.sort((a, b) => a.timeMs - b.timeMs)
+		.slice(0, 60);
+	const hasSfx = sfxEvents.length > 0;
+
+	if (!hasVoice && !hasMusic && !hasSfx) return { audioMuxed: false, musicMuxed: false, sfxMuxed: 0 };
 
 	const args: string[] = ["-y", "-loglevel", "error", "-i", videoPath];
 	const filterParts: string[] = [];
 	const voiceLabels: string[] = [];
+	const mixInputs: string[] = [];
 	let nextInputIdx = 1;
 
-	for (const entry of resolvedVoice) {
-		args.push("-i", entry.wavPath);
-		const idx = nextInputIdx++;
-		const label = `v${idx}`;
-		filterParts.push(`[${idx}:a]aresample=48000,aformat=channel_layouts=stereo,adelay=${entry.delayMs}|${entry.delayMs}[${label}]`);
-		voiceLabels.push(`[${label}]`);
-	}
-
-	if (hasVoice) {
+	if (hasCueVoice) {
+		for (const entry of resolvedVoice) {
+			args.push("-i", entry.wavPath);
+			const idx = nextInputIdx++;
+			const label = `v${idx}`;
+			filterParts.push(`[${idx}:a]aresample=48000,aformat=channel_layouts=stereo,adelay=${entry.delayMs}|${entry.delayMs}[${label}]`);
+			voiceLabels.push(`[${label}]`);
+		}
 		if (voiceLabels.length === 1) {
 			filterParts.push(`${voiceLabels[0]}anull[vout]`);
 		} else {
 			filterParts.push(`${voiceLabels.join("")}amix=inputs=${voiceLabels.length}:duration=longest:dropout_transition=0:normalize=0[vout]`);
 		}
+		mixInputs.push("[vout]");
+	} else if (hasVoiceBed && opts.voiceAudioPath) {
+		args.push("-i", opts.voiceAudioPath);
+		const idx = nextInputIdx++;
+		filterParts.push(`[${idx}:a]aresample=48000,aformat=channel_layouts=stereo[vout]`);
+		mixInputs.push("[vout]");
 	}
 
-	if (hasMusic && opts.musicPath) {
+	if (hasMusic && effectiveMusicPath) {
 		const m = opts.music ?? {};
 		if (m.loop !== false) args.push("-stream_loop", "-1");
 		if (m.startOffsetMs && m.startOffsetMs > 0) {
 			args.push("-ss", (m.startOffsetMs / 1000).toFixed(3));
 		}
-		args.push("-i", opts.musicPath);
+		args.push("-i", effectiveMusicPath);
 		const mIdx = nextInputIdx++;
 
 		const durSec = Math.max(0.2, opts.outputDurationMs / 1000);
 		const baseVol = m.volume ?? (hasVoice ? 0.18 : 0.35);
 		const duck = m.duck ?? 0.3;
-		const voiceSpansSec: Array<[number, number]> = resolvedVoice.map((v) => [v.delayMs / 1000, (v.delayMs + v.cue.durationMs) / 1000]);
+		const voiceSpansSec: Array<[number, number]> = hasCueVoice
+			? resolvedVoice.map((v) => [v.delayMs / 1000, (v.delayMs + v.cue.durationMs) / 1000])
+			: (opts.voiceSpansSec ?? []);
 		const volExpr = buildDuckingVolumeExpr(baseVol, duck, voiceSpansSec);
 
 		const fadeInSec = Math.min(durSec / 2, Math.max(0, (m.fadeInMs ?? 800) / 1000));
@@ -399,41 +487,72 @@ export async function muxAudioTracks(
 			chain.push(`afade=t=out:st=${fadeOutStart.toFixed(3)}:d=${fadeOutSec.toFixed(3)}`);
 		}
 		filterParts.push(`${chain.join(",")}[mout]`);
+		mixInputs.push("[mout]");
 	}
 
-	if (hasVoice && hasMusic) {
-		filterParts.push("[vout][mout]amix=inputs=2:duration=longest:dropout_transition=0:normalize=0[aout]");
-	} else if (hasVoice) {
-		filterParts.push("[vout]anull[aout]");
+	if (hasSfx) {
+		// Deduplicate unique preset files as inputs, split if reused or load directly
+		const sfxLabels: string[] = [];
+		for (let i = 0; i < sfxEvents.length; i++) {
+			const ev = sfxEvents[i];
+			const wav = ensureSfxWavFile(ev.preset);
+			args.push("-i", wav);
+			const idx = nextInputIdx++;
+			const delayMs = Math.max(0, Math.round(ev.timeMs));
+			const vol = Math.min(1.5, Math.max(0.05, ev.volume ?? 0.6));
+			const lbl = `sx${i}`;
+			filterParts.push(
+				`[${idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume=${vol.toFixed(3)},adelay=${delayMs}|${delayMs}[${lbl}]`,
+			);
+			sfxLabels.push(`[${lbl}]`);
+		}
+		if (sfxLabels.length === 1) {
+			filterParts.push(`${sfxLabels[0]}anull[sout]`);
+		} else {
+			filterParts.push(`${sfxLabels.join("")}amix=inputs=${sfxLabels.length}:duration=longest:dropout_transition=0:normalize=0[sout]`);
+		}
+		mixInputs.push("[sout]");
+	}
+
+	if (mixInputs.length === 1) {
+		filterParts.push(`${mixInputs[0]}anull[aout]`);
 	} else {
-		filterParts.push("[mout]anull[aout]");
+		filterParts.push(`${mixInputs.join("")}amix=inputs=${mixInputs.length}:duration=longest:dropout_transition=0:normalize=0[aout]`);
 	}
 
+	const filterFile = videoPath.replace(/\.mp4$/i, `.audio-${Date.now()}.filter.txt`);
 	const tmpOut = videoPath.replace(/\.mp4$/i, ".audio.tmp.mp4");
-	args.push(
-		"-filter_complex",
-		filterParts.join(";"),
-		"-map",
-		"0:v:0",
-		"-map",
-		"[aout]",
-		"-c:v",
-		"copy",
-		"-c:a",
-		"aac",
-		"-b:a",
-		"192k",
-		"-movflags",
-		"+faststart",
-		tmpOut,
-	);
-	await run(ffmpegBin(), args);
-	fs.renameSync(tmpOut, videoPath);
+	fs.writeFileSync(filterFile, filterParts.join(";\n"));
+	try {
+		args.push(
+			"-filter_complex_script",
+			filterFile,
+			"-map",
+			"0:v:0",
+			"-map",
+			"[aout]",
+			"-c:v",
+			"copy",
+			"-c:a",
+			"aac",
+			"-b:a",
+			"192k",
+			"-shortest",
+			"-movflags",
+			"+faststart",
+			tmpOut,
+		);
+		await run(ffmpegBin(), args);
+		fs.renameSync(tmpOut, videoPath);
+	} finally {
+		if (fs.existsSync(filterFile)) fs.rmSync(filterFile, { force: true });
+		if (fs.existsSync(tmpOut)) fs.rmSync(tmpOut, { force: true });
+	}
 
 	let vttPath: string | undefined;
-	if (hasVoice && opts.writeVtt !== false) {
+	if (hasCueVoice && opts.writeVtt !== false) {
 		vttPath = videoPath.replace(/\.mp4$/i, ".vtt");
 		fs.writeFileSync(vttPath, buildVoiceVtt(cues, trims, speeds));
 	}
-	return { audioMuxed: true, musicMuxed: hasMusic, vttPath };
+	return { audioMuxed: true, musicMuxed: hasMusic, sfxMuxed: sfxEvents.length, vttPath };
 }
